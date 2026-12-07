@@ -720,3 +720,111 @@ test('UMBRA_ADMIN_TOKEN_HASH grants moderator rights in every room', async () =>
     await srv.stop();
   }
 });
+
+// ---------------------------------------------------------------------------
+// Reload persistence: one room, same handle, moderator rights survive
+// ---------------------------------------------------------------------------
+test('reloads keep exactly one room, the same handle, and moderator rights', async () => {
+  const srv = await startServer();
+  const sessions = [];
+  try {
+    const slug = randomSlug();
+    const { modToken } = await createRoomMod(srv.base, slug);
+
+    // No-JS reload chain: the meta refresh must live in <noscript> (so JS
+    // mode never schedules a page reload), target this same room, and
+    // carry the handle — reloading must never create a room.
+    let html = await (await fetch(`${srv.base}/r/${slug}`)).text();
+    assert.match(html, /<noscript><meta http-equiv="refresh"/);
+    const handle0 = html.match(/name="handle" value="([^"]+)"/)[1];
+    const color0 = html.match(/name="color" value="([^"]+)"/)[1];
+    for (let i = 0; i < 3; i += 1) {
+      const m = html.match(/http-equiv="refresh" content="[^"]*url=([^"]+)"/);
+      assert.ok(m, 'meta refresh present for no-JS mode');
+      const target = m[1].replace(/&amp;/g, '&');
+      assert.ok(target.startsWith(`/r/${slug}?`), `refresh must target same room, got ${target}`);
+      const res = await fetch(new URL(target, srv.base).toString());
+      assert.equal(res.status, 200);
+      html = await res.text();
+      assert.equal(html.match(/name="handle" value="([^"]+)"/)[1], handle0);
+    }
+    const health = await (await fetch(`http://127.0.0.1:${srv.healthPort}/health`)).json();
+    assert.equal(health.rooms, 1, 'three reloads must not create extra rooms');
+
+    // JS reload: reconnecting with the previously assigned handle keeps the
+    // same identity, and moderator rights re-authenticate on the new socket.
+    const s1 = await wsSession(
+      `ws://127.0.0.1:${srv.mainPort}/ws?room=${slug}&h=${handle0}&c=${color0}`,
+    );
+    sessions.push(s1);
+    assert.equal(s1.welcome.handle, handle0);
+    s1.send({ type: 'auth-mod', token: modToken });
+    await s1.waitFor((f) => f.type === 'mod-ok', 'first mod-ok');
+    const sid1 = s1.welcome.sid;
+    s1.close();
+    await s1.expectClosed();
+    await waitFor(async () => {
+      const h = await (await fetch(`http://127.0.0.1:${srv.healthPort}/health`)).json();
+      return h.connections === 0;
+    }, 6000, 'old socket fully gone');
+    const s2 = await wsSession(
+      `ws://127.0.0.1:${srv.mainPort}/ws?room=${slug}&sid=${sid1}&h=${handle0}&c=${color0}`,
+    );
+    sessions.push(s2);
+    assert.equal(s2.welcome.handle, handle0, 'handle must survive reconnect');
+    s2.send({ type: 'auth-mod', token: modToken });
+    await s2.waitFor((f) => f.type === 'mod-ok', 'mod-ok after reconnect');
+
+    // No-JS moderator persistence: posting once with the token mints a
+    // room-scoped session cookie; later posts (after refreshes) stay
+    // badged with only the cookie — the token is in no URL and no cookie.
+    const first = await postPlain(srv.base, slug, {
+      handle: 'amber-fern',
+      color: '2',
+      text: 'cookie mod one',
+      modtoken: modToken,
+    });
+    assert.equal(first.status, 303);
+    const setCookie = first.headers.get('set-cookie') || '';
+    assert.match(setCookie, /^umbra_mod=[A-Za-z0-9_-]{43}/);
+    assert.match(setCookie, /HttpOnly/);
+    assert.match(setCookie, new RegExp(`Path=/r/${slug}`));
+    assert.ok(!setCookie.includes(modToken), 'cookie must not contain the moderator token');
+    const cookiePair = setCookie.split(';')[0];
+    let page = await (await fetch(`${srv.base}/r/${slug}`)).text();
+    const badges1 = page.split('badge-mod').length - 1;
+
+    const cookiePost = (text, cookie, handle = 'amber-fern') =>
+      fetch(`${srv.base}/r/${slug}/post`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded', cookie },
+        body: new URLSearchParams({ handle, color: '2', text }),
+        redirect: 'manual',
+      });
+    assert.equal((await cookiePost('cookie mod two', cookiePair)).status, 303);
+    page = await (await fetch(`${srv.base}/r/${slug}`)).text();
+    assert.ok(page.includes('cookie mod two'));
+    const badges2 = page.split('badge-mod').length - 1;
+    assert.ok(badges2 > badges1, 'cookie-authenticated post must be badged');
+
+    const bogusCookie = `${cookiePair.split('=')[0]}=${'A'.repeat(43)}`;
+    assert.equal((await cookiePost('bogus cookie text', bogusCookie, 'quiet-moth')).status, 303);
+    page = await (await fetch(`${srv.base}/r/${slug}`)).text();
+    assert.ok(page.includes('bogus cookie text'));
+    assert.equal(
+      page.split('badge-mod').length - 1,
+      badges2,
+      'bogus cookie must not confer the badge',
+    );
+
+    // Static guards: no auto-creation path in the client, and the tab
+    // session persistence is wired up.
+    const appJs = await readFile(path.join(root, 'public', 'app.js'), 'utf8');
+    assert.ok(!appJs.includes('form.submit()'), 'client must never auto-submit creation');
+    assert.ok(appJs.includes('sessionStorage'), 'session persistence expected');
+    assert.ok(appJs.includes('umbra:session:'));
+  } finally {
+    for (const s of sessions) s.close();
+    await srv.stop();
+  }
+});

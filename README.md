@@ -189,6 +189,15 @@ Every action is re-checked server-side against the verified connection; client-s
 or assigned. In the no-JS fallback, paste the token into the optional moderator-token field
 to post with the badge; the full toolbar needs the JS client.
 
+Reloads never create rooms and never change your identity: room pages only reload the
+current room (JS mode uses the WebSocket exclusively — the auto-refresh meta tag exists
+only inside `<noscript>`). The JS client keeps the moderator token, room key and assigned
+handle in tab-scoped `sessionStorage` and re-authenticates over the WebSocket after every
+reconnect, presenting its previous handle so the server re-assigns the same one. In no-JS
+mode the header refresh carries `?h=…&c=…`, and posting once with the token sets the
+room-scoped HttpOnly session cookie described under “JavaScript-off fallback” — moderator
+rights survive refreshes with the token never appearing in any server-visible URL.
+
 **Instance admin (optional, off by default).** Set `UMBRA_ADMIN_TOKEN_HASH` to the sha256 hex
 of an operator-chosen token and that token moderates *every* room on the instance:
 
@@ -217,8 +226,10 @@ The server relays ciphertext and never sees the room key.
 4. Message text is capped at 2,000 characters in the client and on the fallback path. The
    ciphertext envelope is capped at 4,000 base64url characters server-side.
 
-Keys are not stored in `localStorage`, cookies, or anywhere else. The only copy you have is the
-one in your browser history / the invite link. Losing it means losing the room's history.
+Keys are not stored in `localStorage` or anywhere on disk. In JS mode the tab also keeps a
+copy in `sessionStorage` (room key, moderator token, assigned handle — tab-scoped only,
+gone when the tab closes) so reloads don't drop your identity; the fragment remains the
+portable copy. Losing both loses the room's history for you.
 
 ### JavaScript-off fallback (Tor Browser "Safest")
 
@@ -235,7 +246,13 @@ end-to-end encrypted (key present or ciphertext history); plaintext messages kee
 either way.
 
 The fallback keeps a stable handle across refreshes by carrying it in the refresh URL
-(`?h=…&c=…`) — no cookies, no storage. Unsent drafts are cleared by each refresh.
+(`?h=…&c=…`). Unsent drafts are cleared by each refresh. Moderators in no-JS mode paste the
+token into the optional field when posting once; the server then sets a room-scoped,
+HttpOnly session cookie (`Path=/r/<slug>`, 24h, `SameSite=Strict`) carrying a random session
+id it recognizes from memory — the moderator token itself is never put in a URL or in the
+cookie, and the cookie dies with the room. That cookie is the one deliberate exception to
+“no cookies”: it is what keeps moderator rights across no-JS refreshes without ever exposing
+the token.
 
 ---
 
@@ -246,7 +263,7 @@ The fallback keeps a stable handle across refreshes by carrying it in the refres
 | No access logs | Fastify runs with `logger: false`, request logging disabled; socket errors are swallowed |
 | No IP handling | The app never reads or stores client IPs; behind Tor they are proxy addresses anyway |
 | Health endpoint isolation | `/health` runs on loopback port 3001 inside the `app` container only; Tor forwards just `80 -> app:3000`, so health is unreachable via the onion service (and `/health` on the public port returns 404) |
-| No cookies / storage | No `Set-Cookie`; no `localStorage`/`sessionStorage` of content; keys stay in the URL fragment |
+| No cookies / storage (one scoped exception) | Normally nothing is stored: no `Set-Cookie`, no `localStorage` of content; keys live in the URL fragment plus tab-scoped `sessionStorage` (JS mode). The single cookie in the system is the no-JS moderator session (`umbra_mod`, HttpOnly, room-scoped path, random id — never the token), needed to keep moderator rights across refreshes without putting the token in a server-visible URL |
 | No analytics / CDNs / external requests | Inter and JetBrains Mono are self-hosted woff2; all CSS/JS is local |
 | Strict headers | CSP `default-src 'self'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'`, `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`, `Permissions-Policy`, COOP, `X-Frame-Options: DENY` |
 | XSS | Rendered text uses `textContent` only, never `innerHTML`; server templates escape every interpolation |
@@ -449,7 +466,11 @@ knowing which is which matters more than the marketing version.
   “forgot password” flow to abuse). Conversely, anyone who obtains the link — browser
   history, a screenshot, a forwarded URL — holds full moderator power for the room's lifetime:
   deleting history, locking people out, closing the room. Treat moderator links with the same
-  care as room keys, and never include them in invites meant for members.
+  care as room keys, and never include them in invites meant for members. In JS mode the
+  token also sits in tab-scoped `sessionStorage` (readable by any script running in the
+  page — another reason a compromised page is fatal), and in no-JS mode a room-scoped
+  HttpOnly session cookie keeps you moderator across refreshes; that cookie's random id is
+  itself a bearer secret for the room's moderator rights until it expires with the room.
 - **The moderator sees the same ciphertext as everyone else.** Moderation changes nothing
   about confidentiality: a moderator without the room key (`#k=…`) cannot read encrypted
   messages — delete-by-id and clearing work precisely because they need no decryption. A

@@ -228,8 +228,10 @@
           button.disabled = false;
           button.textContent = original;
         }
-        toast('could not create a room \u2014 retrying without encryption');
-        setTimeout(() => form.submit(), 700);
+        // Rooms are created only by this explicit action — never retry by
+        // auto-submitting the plain form (that could silently create a
+        // second, unencrypted room if the API call actually went through).
+        toast('could not create a room \u2014 check the connection and tap again');
       }
     });
   }
@@ -282,6 +284,9 @@
     muted: false,
     members: [],
     modMembers: [],
+    // reload persistence (sessionStorage mirror of the fragment secrets)
+    roomKey: null,
+    savedColor: null,
   };
 
   let renderChain = Promise.resolve();
@@ -320,6 +325,39 @@
   function fillModField() {
     const field = $('modtoken-hidden');
     if (field && state.modToken) field.value = state.modToken;
+  }
+
+  // Reload persistence, tab-scoped only (sessionStorage): the moderator
+  // token, room key, assigned handle/color and session id survive reloads
+  // and reconnects in this tab, but are gone when the tab closes. They are
+  // never sent anywhere except: the mod token in the WS auth message, and
+  // handle/color/sid as WS query params (no secrets in any URL).
+  function loadStoredSession() {
+    try {
+      const raw = sessionStorage.getItem(`umbra:session:${slug}`);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function saveStoredSession() {
+    try {
+      sessionStorage.setItem(
+        `umbra:session:${slug}`,
+        JSON.stringify({
+          mod: state.modToken || undefined,
+          key: state.roomKey || undefined,
+          handle: state.handle || undefined,
+          color: Number.isInteger(state.savedColor) ? state.savedColor : undefined,
+          sid: state.sid || undefined,
+        }),
+      );
+    } catch {
+      /* storage unavailable (private mode etc.) — fragment still works */
+    }
   }
 
   function setNotice(text) {
@@ -587,6 +625,8 @@
 
   function setHandle(handle, color) {
     state.handle = handle;
+    state.savedColor = Number.isInteger(Number(color)) ? Number(color) : 0;
+    saveStoredSession();
     if (youEl) youEl.textContent = handle;
     if ($('you')) {
       const dot = $('you').querySelector('.avatar');
@@ -678,6 +718,7 @@
       if (pastedMod) {
         state.modToken = pastedMod[1];
         fillModField();
+        saveStoredSession();
         if (wsOpen()) sendOnSocket({ type: 'auth-mod', token: state.modToken });
       }
       const match = /[#&](?:k|key)=([A-Za-z0-9_-]+)/.exec(secret);
@@ -707,6 +748,8 @@
 
       state.key = key;
       state.mode = 'enc';
+      state.roomKey = secret;
+      saveStoredSession();
       try {
         const fragment = state.modToken ? `#k=${secret}&mod=${state.modToken}` : `#k=${secret}`;
         history.replaceState(null, '', fragment);
@@ -751,8 +794,15 @@
     // Reconnecting with our server-issued session id keeps bans enforceable
     // (a banned sid is turned away) without ever involving an IP address.
     const sidQs = state.sid ? `&sid=${encodeURIComponent(state.sid)}` : '';
+    // Presenting our assigned handle keeps the same identity across
+    // reloads/reconnects; the server honors it only if still free.
+    // Neither param carries a secret — the mod token travels only in the
+    // WS auth message body.
+    const handleQs = state.handle
+      ? `&h=${encodeURIComponent(state.handle)}&c=${Number(state.savedColor) || 0}`
+      : '';
     const socket = new WebSocket(
-      `${proto}//${location.host}/ws?room=${encodeURIComponent(slug)}${sidQs}`,
+      `${proto}//${location.host}/ws?room=${encodeURIComponent(slug)}${sidQs}${handleQs}`,
     );
     state.ws = socket;
 
@@ -776,7 +826,10 @@
 
       if (payload.type === 'welcome') {
         if (payload.handle) setHandle(payload.handle, payload.color);
-        if (payload.sid) state.sid = payload.sid;
+        if (payload.sid) {
+          state.sid = payload.sid;
+          saveStoredSession();
+        }
         state.locked = payload.locked === true;
         setLockedPill(state.locked);
         setNotice(typeof payload.notice === 'string' ? payload.notice : '');
@@ -1105,9 +1158,21 @@
 
   // --- boot ----------------------------------------------------------------
   (async () => {
-    state.modToken = modTokenFromHash();
+    // Fragment wins; otherwise restore this tab's earlier session (survives
+    // reloads and sidebar navigation back to this room, dies with the tab).
+    const stored = loadStoredSession();
+    state.modToken = modTokenFromHash() || (stored && stored.mod) || null;
+    state.roomKey = keyFromHash() || (stored && stored.key) || null;
+    if (stored && typeof stored.handle === 'string') {
+      state.handle = stored.handle;
+      state.savedColor = Number.isInteger(stored.color) ? stored.color : null;
+    }
+    if (stored && typeof stored.sid === 'string') {
+      state.sid = stored.sid;
+    }
     fillModField();
-    const secret = keyFromHash();
+    saveStoredSession();
+    const secret = state.roomKey;
     if (secret) {
       try {
         state.key = await deriveKey(secret);

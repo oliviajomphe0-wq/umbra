@@ -83,6 +83,10 @@ function createRoom(slug, modHash = null) {
     mutedSids: new Set(),
     mutedHandles: new Set(),
     kickedHandles: new Set(),
+    // No-JS moderator sessions: random ids minted after a token POST, kept
+    // only in memory; the browser carries one in a room-scoped HttpOnly
+    // cookie so refreshes keep moderator rights without any token in a URL.
+    modSessions: new Set(),
   };
   rooms.set(slug, room);
   return room;
@@ -145,6 +149,16 @@ function formField(value) {
     return found ? found.trim() : '';
   }
   return typeof value === 'string' ? value.trim() : '';
+}
+
+function parseCookies(header) {
+  const out = {};
+  if (typeof header !== 'string') return out;
+  for (const part of header.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq > 0) out[part.slice(0, eq).trim()] = part.slice(eq + 1).trim();
+  }
+  return out;
 }
 
 function freshPosters(room) {
@@ -424,9 +438,19 @@ app.post('/r/:slug/post', async (req, reply) => {
   if (!text) return reply.code(400).send();
 
   let isMod = false;
+  let mintModSession = false;
   if (modToken) {
     if (!verifyModToken(room, modToken)) return reply.code(403).send();
     isMod = true;
+    mintModSession = true;
+  } else {
+    // No-JS moderator session cookie (see below): a random id minted at
+    // token-proof time, recognized server-side from memory only. The raw
+    // moderator token is never placed in this cookie or in any URL.
+    const presented = parseCookies(req.headers.cookie).umbra_mod || '';
+    if (/^[A-Za-z0-9_-]{43}$/.test(presented) && room.modSessions.has(presented)) {
+      isMod = true;
+    }
   }
 
   if (room.bannedHandles.has(handle) || room.kickedHandles.has(handle)) {
@@ -450,10 +474,21 @@ app.post('/r/:slug/post', async (req, reply) => {
   broadcast(room, { type: 'message', message });
   broadcastPresence(room);
 
-  return reply
+  const redirect = reply
     .code(303)
-    .header('location', `/r/${slug}?h=${encodeURIComponent(handle)}&c=${color}`)
-    .send();
+    .header('location', `/r/${slug}?h=${encodeURIComponent(handle)}&c=${color}`);
+  if (mintModSession) {
+    const sessionId = randomBytes(32).toString('base64url');
+    room.modSessions.add(sessionId);
+    // Room-scoped, HttpOnly, 24h. Deliberately no Secure attribute: this
+    // service is onion-only (http://*.onion is a secure context in Tor
+    // Browser) and Secure cookies can be dropped on http localhost dev.
+    redirect.header(
+      'set-cookie',
+      `umbra_mod=${sessionId}; HttpOnly; Path=/r/${slug}; Max-Age=86400; SameSite=Strict`,
+    );
+  }
+  return redirect.send();
 });
 
 // --- circuit ----------------------------------------------------------------
@@ -718,7 +753,7 @@ function handleModAction(client, payload) {
   }
 }
 
-function attach(ws, room, presentedSid = '') {
+function attach(ws, room, presentedSid = '', wantHandle = '', wantColor = NaN) {
   // A banned session presenting its old session id never gets in.
   if (presentedSid && SID_RE.test(presentedSid) && room.bannedSids.has(presentedSid)) {
     send(ws, { type: 'banned' });
@@ -741,8 +776,26 @@ function attach(ws, room, presentedSid = '') {
     }
   }
 
-  const handle = uniqueHandle(room.handles);
-  const color = randomInt(COLORS);
+  // Handle persistence across reloads/reconnects: the client presents its
+  // previously assigned handle (?h=&c=, kept in sessionStorage). We honor
+  // it only if it is well-formed, not reserved, and not held by a live
+  // client right now — otherwise we assign a fresh one as before.
+  let handle;
+  let color;
+  if (
+    HANDLE_RE.test(wantHandle) &&
+    !isReservedHandle(wantHandle) &&
+    !room.handles.has(wantHandle)
+  ) {
+    handle = wantHandle;
+    color =
+      Number.isInteger(wantColor) && wantColor >= 0 && wantColor < COLORS
+        ? wantColor
+        : randomInt(COLORS);
+  } else {
+    handle = uniqueHandle(room.handles);
+    color = randomInt(COLORS);
+  }
   const client = {
     ws,
     room,
@@ -902,13 +955,17 @@ app.server.on('upgrade', (req, socket, head) => {
   }
 
   const sid = url.searchParams.get('sid') || '';
+  const wantHandle = url.searchParams.get('h') || '';
+  const wantColor = Number(url.searchParams.get('c'));
 
   wss.handleUpgrade(req, socket, head, (ws) => {
-    wss.emit('connection', ws, req, room, sid);
+    wss.emit('connection', ws, req, room, sid, wantHandle, wantColor);
   });
 });
 
-wss.on('connection', (ws, _req, room, sid) => attach(ws, room, sid));
+wss.on('connection', (ws, _req, room, sid, wantHandle, wantColor) =>
+  attach(ws, room, sid, wantHandle, wantColor),
+);
 
 // ---------------------------------------------------------------------------
 // Housekeeping

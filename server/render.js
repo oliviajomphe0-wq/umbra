@@ -165,7 +165,7 @@ export function landingPage({ onion, rooms }) {
 
   <footer class="landing-foot">
     <span>umbra</span>
-    <span class="mono">no cookies \u00b7 no analytics \u00b7 no localStorage</span>
+    <span class="mono">no analytics \u00b7 no message storage \u00b7 keys stay in your tab</span>
   </footer>
 </main>`;
 
@@ -274,7 +274,7 @@ export function roomPage({ onion, rooms, room, handle, color, present, members =
   </div>
 
   <noscript>
-    <div class="noscript-warn">JavaScript is off. The plain form below still works, but messages posted this way are <strong>unencrypted</strong>, encrypted history stays locked, and this page reloads every 15 seconds (clearing an unsent draft).</div>
+    <div class="noscript-warn">JavaScript is off. The plain form below still works, but messages posted this way are <strong>unencrypted</strong>, encrypted history stays locked, and this page reloads every 15 seconds (clearing an unsent draft). Moderators: paste your moderator token into the optional field when posting once — after that this browser stays moderator for this room across refreshes (a room-scoped session cookie; the token itself is never put in any URL).</div>
   </noscript>
 
   <div class="messages" id="messages" aria-live="polite">
@@ -323,7 +323,12 @@ export function roomPage({ onion, rooms, room, handle, color, present, members =
     body,
     bodyClass: 'page-room',
     dataRoom: room.slug,
-    head: `<meta http-equiv="refresh" content="15;url=/r/${esc(room.slug)}?h=${encodeURIComponent(handle)}&amp;c=${Number(color) || 0}" id="nojs-refresh">`,
+    // The refresh lives inside <noscript> in <head>: browsers with JS on
+    // never schedule it (removing a <meta refresh> element via JS does not
+    // reliably cancel it in Firefox/Tor Browser), so JS mode is pure
+    // WebSocket with no page reloads. With JS off it reloads this same
+    // room, carrying the handle along (?h=&c=) — never creating a room.
+    head: `<noscript><meta http-equiv="refresh" content="15;url=/r/${esc(room.slug)}?h=${encodeURIComponent(handle)}&amp;c=${Number(color) || 0}" id="nojs-refresh"></noscript>`,
   });
 }
 
