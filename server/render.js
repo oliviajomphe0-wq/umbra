@@ -1,0 +1,312 @@
+const ESCAPES = {
+  '&': '&amp;',
+  '<': '&lt;',
+  '>': '&gt;',
+  '"': '&quot;',
+  "'": '&#39;',
+};
+
+export function esc(value) {
+  return String(value ?? '').replace(/[&<>"']/g, (c) => ESCAPES[c]);
+}
+
+function shortOnion(address) {
+  if (!address) return 'establishing\u2026';
+  const name = address.replace(/\.onion$/, '');
+  if (name.length <= 18) return address;
+  return `${name.slice(0, 6)}\u2026${name.slice(-10)}.onion`;
+}
+
+function fmtUtc(ts) {
+  const d = new Date(ts);
+  return `${String(d.getUTCHours()).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')}`;
+}
+
+export function markSvg() {
+  return `<svg class="mark" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+  <circle cx="12" cy="12" r="10" fill="none" stroke="currentColor" stroke-opacity="0.22" stroke-width="1.2"/>
+  <circle cx="12" cy="12" r="6.2" fill="none" stroke="currentColor" stroke-opacity="0.5" stroke-width="1.2"/>
+  <circle cx="12" cy="12" r="2.4" fill="currentColor"/>
+</svg>`;
+}
+
+function sidebarRoom(room, active) {
+  const cls = room.slug === active ? 'room-link is-active' : 'room-link';
+  return `<a class="${cls}" href="/r/${esc(room.slug)}" title="#${esc(room.slug)}">
+  <span class="room-hash">#</span><span class="room-slug">${esc(room.slug)}</span>
+  <span class="room-count">${room.count}</span>
+</a>`;
+}
+
+function sidebar({ onion, rooms, active }) {
+  const roomList = rooms.length
+    ? rooms.map((r) => sidebarRoom(r, active)).join('\n')
+    : '<p class="rooms-empty">no rooms yet.</p>';
+
+  return `<aside class="sidebar" id="sidebar">
+  <a class="brand" href="/" aria-label="umbra home">
+    ${markSvg()}
+    <span class="brand-name">umbra</span>
+  </a>
+
+  <div class="side-label">Rooms</div>
+  <nav class="rooms" aria-label="Rooms">
+    ${roomList}
+  </nav>
+
+  <form class="new-room" method="post" action="/rooms" data-new-room>
+    <button class="new-room-btn" type="submit">
+      <span class="plus">+</span> new room
+    </button>
+  </form>
+
+  <div class="side-foot">
+    <div class="circuit">
+      <div class="circuit-label">Circuit</div>
+      <button class="onion" id="onion" type="button" data-onion="${esc(onion || '')}" title="copy onion address">
+        <span class="onion-text" id="onion-text">${esc(shortOnion(onion))}</span>
+        <span class="onion-copy" aria-hidden="true">copy</span>
+      </button>
+      <div class="circuit-hint">tor v3 \u00b7 click to copy</div>
+    </div>
+    <div class="side-meta">
+      <span class="status-dot" aria-hidden="true"></span>
+      no logs \u00b7 memory only
+    </div>
+  </div>
+</aside>`;
+}
+
+export function layout({
+  title,
+  onion,
+  rooms,
+  active = null,
+  body,
+  bodyClass = '',
+  dataRoom = '',
+  head = '',
+}) {
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<meta name="referrer" content="no-referrer">
+<title>${esc(title)}</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/styles.css">
+${head}
+</head>
+<body class="${esc(bodyClass)}" data-room="${esc(dataRoom)}">
+<button class="menu-btn" id="menu-btn" type="button" aria-label="Toggle sidebar" aria-controls="sidebar" aria-expanded="false">
+  <span></span><span></span>
+</button>
+<div class="scrim" id="scrim" aria-hidden="true"></div>
+${sidebar({ onion, rooms, active })}
+${body}
+<script src="/app.js" defer></script>
+</body>
+</html>`;
+}
+
+export function landingPage({ onion, rooms }) {
+  const roomNote = rooms.length
+    ? `<p class="hero-note">${rooms.length} room${rooms.length === 1 ? '' : 's'} on this circuit \u2014 pick one from the sidebar, or make your own.</p>`
+    : '<p class="hero-note">no rooms on this circuit yet. you can be first \u2014 quietly.</p>';
+
+  const body = `<main class="landing">
+  <div class="landing-inner">
+    <div class="eyebrow"><span class="eyebrow-dot"></span>tor v3 \u00b7 ephemeral \u00b7 end-to-end</div>
+    <h1 class="hero-title">rooms that<br><span class="accent">forget.</span></h1>
+    <p class="lede">anonymous chatrooms that live only in memory. no accounts, no history, no logs. everything is gone in 24 hours \u2014 or the moment the service restarts.</p>
+    <div class="hero-actions">
+      <form method="post" action="/rooms" data-new-room>
+        <button class="btn btn-primary btn-lg" type="submit">Create a room</button>
+      </form>
+      <a class="btn btn-ghost btn-lg" href="/#how">How it works</a>
+    </div>
+    ${roomNote}
+    <noscript>
+      <p class="hero-note">JavaScript is off \u2014 rooms created this way are not encrypted. Enable JavaScript for end-to-end encryption.</p>
+    </noscript>
+  </div>
+
+  <section class="how" id="how" aria-label="How umbra works">
+    <article class="how-card">
+      <div class="how-num">01</div>
+      <h2>A key, not an account</h2>
+      <p>Rooms are encrypted in your browser. The key rides in the link fragment after the <code>#</code>, so the server only ever relays ciphertext.</p>
+    </article>
+    <article class="how-card">
+      <div class="how-num">02</div>
+      <h2>Nothing is written down</h2>
+      <p>Messages sit in RAM for 24 hours, then a sweeper drops them. Restart the container and every room, handle and key is gone.</p>
+    </article>
+    <article class="how-card">
+      <div class="how-num">03</div>
+      <h2>Tor-shaped by default</h2>
+      <p>This service has no clearnet address. The only way in is a v3 onion service with proof-of-work defenses against flood attacks.</p>
+    </article>
+  </section>
+
+  <footer class="landing-foot">
+    <span>umbra</span>
+    <span class="mono">no cookies \u00b7 no analytics \u00b7 no localStorage</span>
+  </footer>
+</main>`;
+
+  return layout({
+    title: 'umbra \u2014 rooms that forget',
+    onion,
+    rooms,
+    body,
+    bodyClass: 'page-landing',
+  });
+}
+
+function messageHtml(m) {
+  const locked = m.kind === 'enc';
+  const text = locked
+    ? '<p class="msg-text locked-text">encrypted message \u2014 open the invite link with its key</p>'
+    : `<p class="msg-text">${esc(m.text)}</p>`;
+  // Plaintext (no-JS fallback) messages are visible to the server; say so on
+  // every single one, not just in a banner you can scroll past.
+  const plainTag = locked ? '' : ' <span class="plain-tag" title="This message was not encrypted">UNENCRYPTED</span>';
+  return `<article class="msg" data-id="${esc(m.id)}">
+  <span class="avatar dot-${Number(m.color) || 0}" aria-hidden="true"></span>
+  <div class="msg-main">
+    <div class="msg-meta">
+      <span class="handle">${esc(m.handle)}</span>${plainTag}
+      <time class="msg-time" data-ts="${Number(m.ts)}" datetime="${new Date(Number(m.ts)).toISOString()}">${fmtUtc(m.ts)} UTC</time>
+    </div>
+    ${text}
+  </div>
+</article>`;
+}
+
+export function roomPage({ onion, rooms, room, handle, color, present }) {
+  const recent = room.messages.slice(-80);
+  // Persistent UNENCRYPTED marker in the header.
+  // - Server-rendered visible by default: with JS off it stays, which is the
+  //   point (the fallback form posts plaintext).
+  // - Hidden immediately when the room already holds ciphertext, and the
+  //   client hides it as soon as it derives a key / sees encrypted history.
+  const hasEncrypted = room.messages.some((m) => m.kind === 'enc');
+  const plainPill = `<span class="pill pill-warn" id="unencrypted-pill" title="Messages here are visible to the server"${hasEncrypted ? ' hidden' : ''}>UNENCRYPTED</span>`;
+  const messageList = recent.length
+    ? recent.map(messageHtml).join('\n')
+    : '<div class="empty-room" id="empty-room"><span class="empty-mark"></span><p>this room is quiet.<br><span>say the first thing.</span></p></div>';
+
+  const body = `<main class="room">
+  <header class="room-head">
+    <div class="room-id">
+      <span class="room-hash">#</span>
+      <h1 class="room-title">${esc(room.slug)}</h1>
+      <span class="pill live"><span class="pill-dot"></span><span id="presence">${present}</span>&nbsp;present</span>
+      ${plainPill}
+      <span class="pill mono">24h ttl</span>
+    </div>
+    <div class="room-actions">
+      <span class="conn" id="conn"><span class="conn-dot"></span><span id="conn-text">connecting</span></span>
+      <button class="btn btn-ghost btn-sm" id="copy-invite" type="button">Copy invite</button>
+    </div>
+  </header>
+
+  <div class="banner" id="banner" hidden></div>
+
+  <noscript>
+    <div class="noscript-warn">JavaScript is off. The plain form below still works, but messages posted this way are <strong>unencrypted</strong>, encrypted history stays locked, and this page reloads every 15 seconds (clearing an unsent draft).</div>
+  </noscript>
+
+  <div class="messages" id="messages" aria-live="polite">
+    <div class="messages-inner" id="messages-inner">
+      ${messageList}
+    </div>
+  </div>
+
+  <div class="composer-wrap">
+    <div class="unlock" id="unlock" hidden>
+      <div class="unlock-copy">
+        <strong>This room is encrypted.</strong>
+        <span>Paste the full invite link or the key that came after <code>#k=</code>.</span>
+      </div>
+      <div class="unlock-row">
+        <input class="input mono" id="unlock-input" type="text" autocomplete="off" spellcheck="false" placeholder="https://\u2026.onion/r/${esc(room.slug)}#k=\u2026">
+        <button class="btn btn-primary btn-sm" id="unlock-btn" type="button">Unlock</button>
+      </div>
+    </div>
+
+    <form class="composer" id="composer" method="post" action="/r/${esc(room.slug)}/post">
+      <input type="hidden" name="handle" value="${esc(handle)}">
+      <input type="hidden" name="color" value="${Number(color) || 0}">
+      <textarea id="input" name="text" rows="1" maxlength="2000" placeholder="say something\u2026" autocomplete="off" spellcheck="false" required></textarea>
+      <div class="composer-bar">
+        <span class="you" id="you"><span class="avatar dot-${Number(color) || 0}" aria-hidden="true"></span><span id="you-handle">${esc(handle)}</span></span>
+        <span class="composer-right">
+          <span class="charcount" id="charcount">0 / 2000</span>
+          <button class="btn btn-primary btn-sm" id="send" type="submit">Send</button>
+        </span>
+      </div>
+    </form>
+    <p class="composer-note" id="composer-note">messages expire in 24 hours \u00b7 keep the invite link if you want the key</p>
+  </div>
+</main>`;
+
+  return layout({
+    title: `#${room.slug} \u00b7 umbra`,
+    onion,
+    rooms,
+    active: room.slug,
+    body,
+    bodyClass: 'page-room',
+    dataRoom: room.slug,
+    head: `<meta http-equiv="refresh" content="15;url=/r/${esc(room.slug)}?h=${encodeURIComponent(handle)}&amp;c=${Number(color) || 0}" id="nojs-refresh">`,
+  });
+}
+
+export function notFoundPage({ onion, rooms }) {
+  const body = `<main class="landing">
+  <div class="landing-inner">
+    <div class="eyebrow"><span class="eyebrow-dot"></span>404</div>
+    <h1 class="hero-title">this room<br><span class="accent">forgot.</span></h1>
+    <p class="lede">The room never existed, or it expired, or the service restarted and wiped it. That is the whole idea.</p>
+    <div class="hero-actions">
+      <form method="post" action="/rooms" data-new-room>
+        <button class="btn btn-primary btn-lg" type="submit">Create a room</button>
+      </form>
+      <a class="btn btn-ghost btn-lg" href="/">Back home</a>
+    </div>
+  </div>
+</main>`;
+
+  return layout({
+    title: 'not found \u00b7 umbra',
+    onion,
+    rooms,
+    body,
+    bodyClass: 'page-landing',
+  });
+}
+
+export function errorPage({ onion, rooms, status }) {
+  const body = `<main class="landing">
+  <div class="landing-inner">
+    <div class="eyebrow"><span class="eyebrow-dot"></span>${esc(status)}</div>
+    <h1 class="hero-title">something<br><span class="accent">flickered.</span></h1>
+    <p class="lede">The request could not be completed. Nothing was logged, because nothing is ever logged.</p>
+    <div class="hero-actions">
+      <a class="btn btn-ghost btn-lg" href="/">Back home</a>
+    </div>
+  </div>
+</main>`;
+
+  return layout({
+    title: `${status} \u00b7 umbra`,
+    onion,
+    rooms,
+    body,
+    bodyClass: 'page-landing',
+  });
+}

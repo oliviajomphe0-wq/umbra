@@ -1,0 +1,65 @@
+name: umbra
+
+services:
+  app:
+    build:
+      context: .
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      HEALTH_PORT: "3001"
+      ONION_HOSTNAME_FILE: /shared/hostname
+    volumes:
+      - onion-address:/shared:ro
+    networks:
+      - umbra
+    # Only reachable by tor on the internal network. No ports are published.
+    # The health server (3001) is loopback-only inside the container and is
+    # not forwarded by Tor, so it is not exposed here either.
+    expose:
+      - "3000"
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:3001/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  tor:
+    build:
+      context: ./tor
+    restart: unless-stopped
+    depends_on:
+      - app
+    volumes:
+      # The v3 service keys live here; keep this volume for a stable address.
+      - tor-keys:/var/lib/tor/umbra
+      # Public hostname handoff to the app (no secrets).
+      - onion-address:/shared
+    networks:
+      # tor sits on the internal app network and on a separate egress network
+      # so it can reach the Tor network. The app has no egress at all.
+      - umbra
+      - egress
+
+networks:
+  umbra:
+    internal: true
+  egress:
+    driver: bridge
+
+volumes:
+  tor-keys:
+  onion-address:

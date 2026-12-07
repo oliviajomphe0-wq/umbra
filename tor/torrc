@@ -1,0 +1,12 @@
+SocksPort 0
+ControlPort 0
+RunAsDaemon 0
+DataDirectory /var/lib/tor
+User tor
+
+Log notice stdout
+
+HiddenServiceDir /var/lib/tor/umbra/
+HiddenServiceVersion 3
+HiddenServicePort 80 app:3000
+HiddenServicePoWDefensesEnabled 1

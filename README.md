@@ -1,0 +1,426 @@
+# umbra
+
+anonymous, ephemeral, end-to-end encrypted chatrooms. reachable **only** as a Tor v3 onion
+service — there is no clearnet listener, no account system, and no database.
+
+Everything lives in RAM. Restart the app and every room, message, handle and key is gone.
+
+```
+        Tor network
+             │   v3 onion service + proof-of-work defenses
+      ┌──────▼──────┐        umbra (internal, no egress)        ┌─────────────┐
+      │     tor     │◄────────────────────────────────────────►│     app     │
+      │  :9050 off  │      HiddenServicePort 80 → app:3000      │  :3000      │
+      └──────┬──────┘                                           └─────────────┘
+             │ egress bridge (Tor traffic only)
+             ▼
+        the internet
+```
+
+The `app` container publishes no ports and sits only on an `internal` Docker network, so it
+cannot be reached from the host, the LAN, or the internet. `tor` is the only bridge, and it
+only forwards the onion service (`HiddenServicePort 80 app:3000`).
+
+Health checks live on a **separate port** (`3001`) bound to loopback inside the `app`
+container. Tor does not forward it, so `/health` is unreachable through the onion service;
+only the in-container Docker healthcheck (and `docker compose exec`) can reach it.
+
+---
+
+## Quick start
+
+```bash
+docker compose up -d --build
+docker compose logs -f app
+```
+
+First boot takes a while: Tor has to bootstrap and publish the service. When it is ready the
+app prints:
+
+```
+[umbra] onion service ready: http://<56-char-address>.onion
+```
+
+Open that address in Tor Browser. To read it again later:
+
+```bash
+docker compose exec tor cat /var/lib/tor/umbra/hostname
+```
+
+The address is also exposed in the UI sidebar **Circuit** card (shortened, click to copy the
+full value).
+
+### Requirements
+
+- Docker Engine with Compose v2
+- Tor Browser (or any client that can reach v3 onion services). Proof-of-work defenses are
+  enabled, so clients should run Tor 0.4.8+ / a recent Tor Browser.
+
+---
+
+## Run on your phone
+
+No Docker, no computer needed — just your phone. This was written for a complete beginner
+with a Samsung Galaxy A71 (any recent Android phone works the same way). Do it in this order:
+
+### 1. Install two apps
+
+- **Termux** — install it from **F-Droid** (f-droid.org). Do *not* use the Google Play Store
+  version; it is years out of date and broken. In F-Droid, search "Termux", install it, and
+  also install **Termux:API** (search "Termux:API") — the keep-awake step below needs it.
+- **Tor Browser** — install it from F-Droid or Google Play (publisher: Tor Project). This is
+  the browser you will open your Umbra address in.
+
+### 2. Type these 4 lines in Termux
+
+Open Termux. You will see a black screen with white text and a `$` — that is normal. Tap the
+screen, paste/type each line, and press **Enter** after each one:
+
+```
+pkg install -y git
+git clone https://github.com/YOUR-GITHUB-NAME/umbra.git
+cd umbra
+bash scripts/termux-setup.sh
+```
+
+(Replace `YOUR-GITHUB-NAME` with the GitHub username that owns this repository.)
+
+These install Git, download Umbra, then install Node.js, Tor and `age`, and set everything up.
+The first run can take a few minutes — you will see lots of scrolling text and the battery may
+get warm. That is normal. Wait until you see the words **`Done. Now start Umbra with:`** and a
+fresh `$` prompt.
+
+### 3. Start Umbra
+
+```
+bash scripts/termux-start.sh
+```
+
+Wait about a minute on the first run (Tor is connecting to the network). When it is ready,
+the screen will show a boxed message like this — your address will be different:
+
+```
+============================================================
+  YOUR UMBRA ADDRESS — keep this secret:
+
+        http://abcdefghijkmnpqrstuvwxyz23456789abcdefghijkm.onion
+
+  Open that address in Tor Browser on this phone.
+  Press Ctrl+C here to stop Umbra.
+============================================================
+```
+
+**Leave this screen open.** Umbra runs right here in Termux. If you close Termux or swipe it
+away, Umbra stops. Pressing **Ctrl+C** (in Termux: volume-down + `C`, or swipe down and pick
+"C" from the extra keys row) stops it on purpose.
+
+### 4. Open your address in Tor Browser
+
+1. Copy the `http://….onion` address shown in Termux (long-press to select it).
+2. Open **Tor Browser**, let it connect, and paste the address into its address bar.
+3. You should see the dark Umbra page. Create a room, copy the invite link (it ends in
+   `#k=…`), and send that link to whoever you want to chat with. Nothing works in a normal
+   browser — it must be Tor Browser.
+
+### Keeping your phone awake
+
+Android will try to put Termux to sleep and kill Umbra. Two things help:
+
+- `termux-start.sh` already asks Termux to stay awake (`termux-wake-lock`) when it starts.
+  It needs the **Termux:API** app installed (step 1) to work.
+- Still set Termux to "Unrestricted" battery usage: **Settings → Apps → Termux → Battery →
+  Unrestricted**. On Samsung phones also check **Settings → Battery → Background usage
+  limits** and remove Termux from "Put unused apps to sleep" / sleeping apps.
+
+Even with a wake lock, locking the phone screen for hours may pause things — Umbra is a
+leave-it-running-in-Termux setup, not a background service. Restart it any time with
+`bash scripts/termux-start.sh`; your `.onion` address stays the same because the Tor keys
+live in `~/.umbra/tor/` on the phone. Wipe everything by deleting the `umbra` folder and
+`~/.umbra`.
+
+---
+
+## Using it
+
+- **Create a room** — every room gets a random 12-character slug. With JS enabled the browser
+  also generates a 32-byte room key and puts it in the URL fragment (`#k=…`).
+- **Invite** — the room header's *Copy invite* button copies the full link, key included.
+  Anyone with the link can read and write. Anyone without the key sees ciphertext.
+- **Identity** — no accounts. Each session gets a server-assigned `adjective-noun` handle and a
+  color dot. It exists only in memory and disappears with the socket/page.
+- **Presence** — the header shows "N present" (live WebSocket clients plus no-JS posters seen in
+  the last two minutes).
+- **Ephemerality** — messages expire 24 hours after they arrive; a sweeper runs every minute.
+  The service keeps at most 500 messages per room and 200 rooms. Rooms with no connected
+  clients and no activity for 24 hours are evicted entirely, and WebSocket connections are
+  capped globally (500 by default) as well as per room (64).
+
+Rooms joined from the sidebar are just the slug — no key — so they open locked. Paste the
+invite link (or the `#k=…` value) into the unlock box to read and write.
+
+---
+
+## Encryption
+
+The server relays ciphertext and never sees the room key.
+
+1. The secret is 32 random bytes, base64url-encoded, placed after `#` in the URL. Browsers do
+   not send fragments to servers, and `Referrer-Policy: no-referrer` is set as a second guard.
+2. In the browser:
+   - key material = `HKDF-SHA256(secret, salt = room slug, info = "umbra/v1")`
+   - messages = `AES-256-GCM`, random 12-byte IV, `additionalData = room slug`
+   - plaintext payload = `{ "v": 1, "t": "<message>" }`
+3. The wire envelope is `{ "k": "aes-gcm", "iv": "…", "ct": "…" }`. The server validates shape
+   and length, stores it in RAM, and broadcasts it to the room.
+4. Message text is capped at 2,000 characters in the client and on the fallback path. The
+   ciphertext envelope is capped at 4,000 base64url characters server-side.
+
+Keys are not stored in `localStorage`, cookies, or anywhere else. The only copy you have is the
+one in your browser history / the invite link. Losing it means losing the room's history.
+
+### JavaScript-off fallback (Tor Browser "Safest")
+
+With JS disabled there is no WebCrypto, so the fallback is a server-rendered page with a plain
+`POST` form and a 15-second meta refresh. **Messages posted through that form are unencrypted
+and visible to the server.** Encrypted history appears only as placeholders while JS is off.
+The page renders a `<noscript>` warning saying exactly this; use Standard mode when you want
+end-to-end encryption.
+
+So there is no ambiguity about which mode you are in, the no-JS page shows a persistent
+**UNENCRYPTED** marker in the room header, and every plaintext message carries its own
+UNENCRYPTED tag. With JS enabled the header marker disappears as soon as the room is
+end-to-end encrypted (key present or ciphertext history); plaintext messages keep their tag
+either way.
+
+The fallback keeps a stable handle across refreshes by carrying it in the refresh URL
+(`?h=…&c=…`) — no cookies, no storage. Unsent drafts are cleared by each refresh.
+
+---
+
+## Privacy hardening
+
+| Control | Implementation |
+| --- | --- |
+| No access logs | Fastify runs with `logger: false`, request logging disabled; socket errors are swallowed |
+| No IP handling | The app never reads or stores client IPs; behind Tor they are proxy addresses anyway |
+| Health endpoint isolation | `/health` runs on loopback port 3001 inside the `app` container only; Tor forwards just `80 -> app:3000`, so health is unreachable via the onion service (and `/health` on the public port returns 404) |
+| No cookies / storage | No `Set-Cookie`; no `localStorage`/`sessionStorage` of content; keys stay in the URL fragment |
+| No analytics / CDNs / external requests | Inter and JetBrains Mono are self-hosted woff2; all CSS/JS is local |
+| Strict headers | CSP `default-src 'self'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'`, `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`, `Permissions-Policy`, COOP, `X-Frame-Options: DENY` |
+| XSS | Rendered text uses `textContent` only, never `innerHTML`; server templates escape every interpolation |
+| Rate limiting | Token bucket per socket: 3 msg/s sustained, burst 6; 30 strikes closes the socket; max 2,000 chars per message |
+| Capacity limits | 64 concurrent WS participants per room, 500 global WS connections, 500 messages per room, 200 rooms (further creation gets 503), rooms idle >24h evicted, 60 new rooms per minute |
+| Presence abuse | No-JS posters leave presence after two minutes |
+
+---
+
+## Endpoints
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET` | `/` | landing page + room directory |
+| `GET` | `/r/:slug` | room page (JS client; server-rendered fallback) |
+| `POST` | `/rooms` | create room from a plain form |
+| `POST` | `/api/rooms` | create room from JS (`{ "slug": "..." }`) |
+| `POST` | `/r/:slug/post` | no-JS plaintext fallback |
+| `GET` | `/api/circuit` | current onion address for the sidebar |
+| `GET` | `:3001/health` | liveness **inside the app container only** (loopback port 3001; not forwarded by Tor, 404 on the public port) |
+| `WS` | `/ws?room=:slug` | ciphertext relay |
+
+`/health` is not reachable through the onion service at all. It exists on loopback port 3001
+inside the container for the Docker healthcheck and local `docker compose exec` checks:
+
+```bash
+docker compose exec app node -e "fetch('http://127.0.0.1:3001/health').then(r=>r.text()).then(console.log)"
+```
+
+---
+
+## Backing up the onion keys
+
+The service keys live in the named volume `umbra_tor-keys` at `/var/lib/tor/umbra/`. Lose that
+volume and the `.onion` address is gone forever.
+
+Backups use [`age`](https://age-encryption.org) in passphrase (scrypt) mode — no key files to
+manage, authenticated encryption, and widely packaged:
+
+```bash
+sudo apt install age        # Debian/Ubuntu; macOS: brew install age
+./scripts/backup-keys.sh
+# or non-interactively: UMBRA_BACKUP_PASSPHRASE='long passphrase' ./scripts/backup-keys.sh my-backup.age
+```
+
+The script tars the key directory inside the `tor` container and encrypts it with
+`age --encrypt --passphrase`, writing `umbra-keys-<timestamp>.tar.gz.age` and a `.sha256` next
+to it. It prints the onion address and the restore command.
+
+Notes on passphrases: `age` only reads passphrases from a terminal, never from stdin or the
+environment. The scripts handle this for you — interactively they prompt (and confirm, and
+enforce a minimum length), and with `UMBRA_BACKUP_PASSPHRASE` set they feed the passphrase
+through a pty using the util-linux `script` command. If you let bare `age` prompt you, pick a
+long passphrase and do **not** leave it empty (age would autogenerate one you'd have to save).
+
+Keep the archive offline. Anyone with it can impersonate your service.
+
+### Restoring
+
+```bash
+docker compose down                 # stops both containers; volumes are kept
+./scripts/restore-keys.sh umbra-keys-20260101T000000Z.tar.gz.age
+docker compose up -d
+```
+
+Manual restore is the same idea:
+
+```bash
+docker compose stop tor app
+age --decrypt -o keys.tar.gz umbra-keys-20260101T000000Z.tar.gz.age   # prompts for the passphrase
+docker compose run --rm -T --no-deps --entrypoint sh tor -c '
+    tar -C /var/lib/tor -xzf - &&
+    chown -R tor:tor /var/lib/tor/umbra &&
+    chmod 700 /var/lib/tor/umbra' < keys.tar.gz
+docker compose up -d
+```
+
+Do not run two instances with the same key at once. The network will talk to whichever
+descriptor is newest, and clients will see a confusing service.
+
+---
+
+## Optional: vanity prefix (mkp224o)
+
+A prefix like `umbra…` costs roughly 32<sup>n</sup> attempts for `n` characters; five or six
+characters is already a long CPU search. This step is optional and not required for a working
+service.
+
+```bash
+sudo apt install build-essential libsodium-dev autoconf automake libtool pkg-config
+git clone https://github.com/cathugger/mkp224o.git
+cd mkp224o
+./autogen.sh
+./configure
+make -j"$(nproc)"
+
+# search for keys starting with "umbra"
+./mkp224o -d keys -n 1 umbra
+```
+
+`keys/` then contains a directory such as `umbra….onion/` with `hostname`,
+`hs_ed25519_secret_key` and `hs_ed25519_public_key`. Install it into the volume:
+
+```bash
+docker compose stop tor
+tar -C "keys/umbra<rest>.onion" -czf - . \
+  | docker compose run --rm -T --no-deps --entrypoint sh tor -c '
+      rm -rf /var/lib/tor/umbra/* &&
+      tar -C /var/lib/tor/umbra -xzf - &&
+      chown -R tor:tor /var/lib/tor/umbra &&
+      chmod 700 /var/lib/tor/umbra'
+docker compose up -d
+```
+
+Then back the new keys up. The old address is unreachable once the descriptor changes.
+
+---
+
+## Development (without Docker)
+
+```bash
+npm install
+ONION_HOSTNAME_FILE=/tmp/fake-hostname npm start
+# or: ONION_ADDRESS=exampleexampleexampleexampleexampleexampleexampleexample.onion npm start
+```
+
+Open <http://127.0.0.1:3000>. WebCrypto is available on localhost, so encryption works in
+development. `ONION_HOSTNAME_FILE` defaults to `/var/lib/tor/umbra/hostname`; the server polls
+it until it appears.
+
+### Tests
+
+```bash
+npm test            # integration tests: health-port isolation, TTL expiry,
+                    # rate limiting, fragment-key isolation, room/WS caps, idle eviction
+npm run test:backup # age backup/restore round-trip with a stubbed docker
+                    # (needs: age, util-linux `script`)
+```
+
+The integration tests spawn the real server on ephemeral ports, so they exercise the actual
+HTTP/WebSocket paths rather than reimplementations of them.
+
+---
+
+## Threat model
+
+This section is deliberately blunt. Umbra reduces some risks a lot and others barely at all;
+knowing which is which matters more than the marketing version.
+
+### What Umbra protects against
+
+- **The server operator reading your messages (encrypted mode).** With JavaScript enabled and
+  the room key in the link fragment, message bodies are AES-256-GCM ciphertext before they
+  leave the browser. The server stores and relays ciphertext only, and by construction never
+  receives the key (fragments are not sent in HTTP requests — covered by a test).
+- **History at rest.** There is no database and no chat data on disk. Messages live in RAM for
+  24 hours, then are swept; restarting the container destroys every room and message. A seized
+  or imaged disk yields no conversation history (the onion keys in the `tor` volume are the
+  exception — see below).
+- **Casual network exposure.** The service has no clearnet address, publishes no host ports,
+  and the app container has no egress route. Interacting with it requires Tor, which hides the
+  server's network location from visitors and the visitor's address from the server.
+- **Third-party tracking.** No analytics, no CDNs, no external fonts or requests: nothing
+  phones home, and the only origin a client ever talks to is the onion service itself.
+- **Opportunistic abuse.** Per-socket rate limiting, global room/socket caps, message-size
+  limits and Tor's proof-of-work defenses bound the cheap ways to flood or exhaust it.
+
+### What Umbra does **not** protect against
+
+- **Traffic analysis and metadata.** The relay necessarily sees who joined which room and
+  when, message timing and sizes, ciphertext lengths, handles/colors and presence counts.
+  A global passive adversary — or anyone who can observe both ends — can correlate traffic
+  despite Tor. Lengths alone leak a lot; padded/traffic-shaped messaging is out of scope.
+- **A compromised server or host.** You are trusting the machine running this code. Someone
+  who controls it can serve modified JavaScript that exfiltrates keys as users load the page
+  (the client code is self-hosted *by that server*, so there is no independent supply chain to
+  fall back on), dump process memory (which holds plaintext fallback messages), or watch
+  ciphertext. Self-hosting removes third parties; it does not remove the operator.
+- **The no-JS fallback.** In Tor Browser *Safest* mode there is no WebCrypto, so fallback
+  messages are plaintext and fully visible to the server. The persistent UNENCRYPTED markers
+  exist to make sure nobody mistakes that mode for the encrypted one — they do not fix it.
+- **Endpoint compromise.** Malware, a shoulder-surfed screen, browser history/console, or
+  anyone you forwarded the invite link to can read everything. The room key lives in URLs, so
+  it ends up in browser history, bookmarks, chat logs and screenshots. Treat invite links as
+  credentials.
+- **Key compromise + recorded ciphertext = readable history.** There is no per-message forward
+  secrecy: one room key opens every message encrypted under it. Anyone who recorded relay
+  traffic and later obtains the key can decrypt that room's history (bounded by the 24h TTL
+  only for what the *server* kept, not for what an observer recorded).
+- **Impersonation.** There are no accounts, so there is nothing to authenticate against. In
+  encrypted mode the server assigns a fresh handle per socket, but handles prove nothing; in
+  the plaintext fallback anyone can submit any handle at all. Content, not identity, is the
+  only signal — and anyone with the invite link is a full participant.
+- **Room enumeration.** The landing page lists live room slugs to any visitor. Slugs are
+  12 random characters, so they are not trivially guessable, but "knowing the address" should
+  not be treated as secrecy for a room's existence.
+- **Availability attacks.** Caps and PoW defenses raise the cost of flooding; they do not
+  prevent a determined attacker from exhausting sockets, rooms, or bandwidth, or from simply
+  knocking the host offline.
+- **Tor itself.** Protection inherits Tor's assumptions (notably against end-to-end
+  correlation by a global observer) and Tor Browser's correctness. An outdated or
+  malicious client undermines everything above it.
+- **The onion keys and backups.** Whoever has `hs_ed25519_secret_key` — from the Docker volume
+  or an `age` backup — *is* the service. Host compromise, a lost volume, or a leaked backup
+  means impersonation or permanent loss of the address. Keep backups offline and encrypted.
+
+### Assumptions
+
+- You run a current Tor Browser in Standard (or Safer) mode for encrypted rooms.
+- The host and Docker daemon are trusted and patched; the deployment is single-operator.
+- Room keys are shared out-of-band over a channel you trust more than the room itself.
+- This code has **not** had an independent security audit. It is small and readable on
+  purpose, but treat that as a starting point for review, not a guarantee.
+
+No cookies, no analytics, no CDN, no fonts fetched from anyone else. That is the whole point.
+
+---
+
+MIT.

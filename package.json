@@ -1,0 +1,20 @@
+{
+  "name": "umbra",
+  "version": "1.0.0",
+  "description": "anonymous, ephemeral, end-to-end encrypted chatrooms over a Tor v3 onion service",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "start": "node server/index.js",
+    "dev": "node --watch server/index.js",
+    "test": "node --test tests/integration.test.mjs",
+    "test:backup": "bash tests/backup-age.test.sh"
+  },
+  "dependencies": {
+    "@fastify/formbody": "^8.0.2",
+    "@fastify/static": "^8.3.0",
+    "fastify": "^5.12.8",
+    "ws": "^8.23.1"
+  }
+}

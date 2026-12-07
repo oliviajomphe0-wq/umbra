@@ -1,0 +1,9 @@
+node_modules/
+.umbra/
+*.log
+*.age
+*.age.sha256
+*.enc
+*.enc.sha256
+umbra-keys-*
+.DS_Store
