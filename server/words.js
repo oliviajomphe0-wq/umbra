@@ -24,10 +24,19 @@ export function randomHandle() {
   return `${ADJECTIVES[randomInt(ADJECTIVES.length)]}-${NOUNS[randomInt(NOUNS.length)]}`;
 }
 
+// "moderator" (and close look-alikes) is reserved: no user may choose it or
+// be assigned it, so the server-stamped MODERATOR badge stays meaningful.
+export function isReservedHandle(handle) {
+  if (typeof handle !== 'string') return true;
+  const normalized = handle.toLowerCase().replace(/[^a-z0-9]/g, '');
+  if (!normalized) return true;
+  return normalized === 'mod' || normalized === 'mods' || normalized.includes('moderator');
+}
+
 export function uniqueHandle(taken) {
   for (let i = 0; i < 64; i += 1) {
     const handle = randomHandle();
-    if (!taken.has(handle)) return handle;
+    if (!taken.has(handle) && !isReservedHandle(handle)) return handle;
   }
   return randomHandle();
 }

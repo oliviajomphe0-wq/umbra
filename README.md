@@ -161,6 +161,45 @@ live in `~/.umbra/tor/` on the phone. Wipe everything by deleting the `umbra` fo
 Rooms joined from the sidebar are just the slug — no key — so they open locked. Paste the
 invite link (or the `#k=…` value) into the unlock box to read and write.
 
+### Moderation (no accounts, no passwords)
+
+Whoever creates a room becomes its moderator. The server generates a 32-byte moderator token
+and shows it **exactly once**, in a private moderator link ending in `#mod=…`:
+
+- With JavaScript on, creating a room lands you in it with both fragments
+  (`#k=…&mod=…`) — bookmark that exact page. The room's *Copy invite* link deliberately
+  leaves `#mod=` out, so sharing invites never shares moderation.
+- With JavaScript off, creation shows a one-time page with the moderator link instead.
+
+The fragment is never sent to the server in a URL; the browser presents the token over the
+WebSocket (`auth-mod`) and the server verifies it against the stored **sha256 hash** — the
+plaintext token is never stored. If you lose the moderator link there is no recovery: the
+room simply has no moderator until it expires. Anyone holding the link *is* the moderator,
+so treat it like a password.
+
+Moderators get a server-stamped **MODERATOR** badge (accent pill + shield) next to their
+handle, in the member list and the header, plus a toolbar with:
+
+- delete any message by id (users see “message removed by moderator”) — works on ciphertext,
+- kick / mute / ban a member (bans are by per-connection session id, never IP),
+- lock the room, clear all messages, close the room, set a pinned notice.
+
+Every action is re-checked server-side against the verified connection; client-supplied
+“role” fields are ignored, and the handle `moderator` (and look-alikes) can never be chosen
+or assigned. In the no-JS fallback, paste the token into the optional moderator-token field
+to post with the badge; the full toolbar needs the JS client.
+
+**Instance admin (optional, off by default).** Set `UMBRA_ADMIN_TOKEN_HASH` to the sha256 hex
+of an operator-chosen token and that token moderates *every* room on the instance:
+
+```bash
+TOKEN=$(node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))")
+echo "$TOKEN"   # save this safely — it is shown once
+printf %s "$TOKEN" | sha256sum   # put this hex value in UMBRA_ADMIN_TOKEN_HASH
+```
+
+Append `&mod=$TOKEN` to any room link to act as admin there. Unset = no instance admin.
+
 ---
 
 ## Encryption
@@ -213,6 +252,7 @@ The fallback keeps a stable handle across refreshes by carrying it in the refres
 | XSS | Rendered text uses `textContent` only, never `innerHTML`; server templates escape every interpolation |
 | Rate limiting | Token bucket per socket: 3 msg/s sustained, burst 6; 30 strikes closes the socket; max 2,000 chars per message |
 | Capacity limits | 64 concurrent WS participants per room, 500 global WS connections, 500 messages per room, 200 rooms (further creation gets 503), rooms idle >24h evicted, 60 new rooms per minute |
+| Moderation without accounts | Per-room moderator token (32 random bytes) shown once as a `#mod=` fragment link; server stores only its sha256 hash, verifies it in-band over WS/POST, and stamps the MODERATOR badge itself. Client-supplied roles are ignored; the handle `moderator` is reserved. Optional instance admin via `UMBRA_ADMIN_TOKEN_HASH` (unset = off) |
 | Presence abuse | No-JS posters leave presence after two minutes |
 
 ---
@@ -342,7 +382,8 @@ it until it appears.
 
 ```bash
 npm test            # integration tests: health-port isolation, TTL expiry,
-                    # rate limiting, fragment-key isolation, room/WS caps, idle eviction
+                    # rate limiting, fragment-key isolation, room/WS caps, idle eviction,
+                    # moderator auth/forgery, privileges, reserved handles, instance admin
 npm run test:backup # age backup/restore round-trip with a stubbed docker
                     # (needs: age, util-linux `script`)
 ```
@@ -400,7 +441,21 @@ knowing which is which matters more than the marketing version.
 - **Impersonation.** There are no accounts, so there is nothing to authenticate against. In
   encrypted mode the server assigns a fresh handle per socket, but handles prove nothing; in
   the plaintext fallback anyone can submit any handle at all. Content, not identity, is the
-  only signal — and anyone with the invite link is a full participant.
+  only signal — and anyone with the invite link is a full participant. The one exception is
+  the MODERATOR badge: the server stamps it only after verifying a token hash, and the handle
+  `moderator` itself is reserved so nobody can fake the look of it.
+- **Moderator token loss (and theft).** Moderation rights are a bearer secret with no reset:
+  lose the `#mod=…` link and that room has no moderator until it expires (there is no
+  “forgot password” flow to abuse). Conversely, anyone who obtains the link — browser
+  history, a screenshot, a forwarded URL — holds full moderator power for the room's lifetime:
+  deleting history, locking people out, closing the room. Treat moderator links with the same
+  care as room keys, and never include them in invites meant for members.
+- **The moderator sees the same ciphertext as everyone else.** Moderation changes nothing
+  about confidentiality: a moderator without the room key (`#k=…`) cannot read encrypted
+  messages — delete-by-id and clearing work precisely because they need no decryption. A
+  moderator is trusted for *availability and room hygiene*, not for secrecy; if the creator’s
+  bookmarked link contains both fragments, that one link is both keys, and losing it loses
+  both. (The optional instance-admin token is broader still: one leak moderates every room.)
 - **Room enumeration.** The landing page lists live room slugs to any visitor. Slugs are
   12 random characters, so they are not trivially guessable, but "knowing the address" should
   not be treated as secrecy for a room's existence.

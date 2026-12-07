@@ -2,14 +2,14 @@ import Fastify from 'fastify';
 import fastifyStatic from '@fastify/static';
 import formbody from '@fastify/formbody';
 import { WebSocketServer } from 'ws';
-import { randomBytes, randomInt } from 'node:crypto';
+import { createHash, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { landingPage, roomPage, notFoundPage, errorPage } from './render.js';
-import { uniqueHandle, randomColor, COLORS } from './words.js';
+import { landingPage, roomPage, notFoundPage, errorPage, modLinkPage } from './render.js';
+import { uniqueHandle, randomColor, COLORS, isReservedHandle } from './words.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -49,6 +49,12 @@ const PRESENCE_WINDOW_MS = 120 * 1000;       // no-JS posters count as present
 const SLUG_RE = /^[a-z0-9]{12}$/;
 const HANDLE_RE = /^[a-z]{2,16}(?:-[a-z]{2,16}){1,2}$/;
 const SLUG_ALPHABET = 'abcdefghjkmnpqrstuvwxyz23456789';
+const MOD_TOKEN_RE = /^[A-Za-z0-9_-]{43}$/; // 32 bytes, base64url, unpadded
+const SID_RE = /^[A-Za-z0-9_-]{8,64}$/;     // per-connection session id
+const MAX_NOTICE_CHARS = 500;
+// Optional instance admin: sha256 hex (or base64url) of an operator-chosen
+// token. Grants moderator rights in every room. Off when unset.
+const ADMIN_TOKEN_HASH = (process.env.UMBRA_ADMIN_TOKEN_HASH || '').trim();
 
 // ---------------------------------------------------------------------------
 // State (memory only; a restart wipes everything)
@@ -58,7 +64,7 @@ const rooms = new Map();
 const startedAt = Date.now();
 let totalWsConnections = 0;
 
-function createRoom(slug) {
+function createRoom(slug, modHash = null) {
   const room = {
     slug,
     createdAt: Date.now(),
@@ -66,7 +72,17 @@ function createRoom(slug) {
     messages: [],
     clients: new Set(),
     handles: new Set(),
-    posters: new Map(),
+    posters: new Map(), // handle -> { ts, color, mod } (no-JS posters)
+    // Moderation state. Only the sha256 hash of the room's moderator token
+    // is ever stored — never the token itself.
+    modHash,
+    locked: false,
+    notice: '',
+    bannedSids: new Set(),
+    bannedHandles: new Set(),
+    mutedSids: new Set(),
+    mutedHandles: new Set(),
+    kickedHandles: new Set(),
   };
   rooms.set(slug, room);
   return room;
@@ -85,11 +101,58 @@ function validSlug(slug) {
   return typeof slug === 'string' && SLUG_RE.test(slug);
 }
 
+// --- moderator tokens --------------------------------------------------------
+// The plaintext token is shown to the creator exactly once (moderator link
+// fragment / creation response). At rest we keep only its sha256 hash.
+function newModToken() {
+  return randomBytes(32).toString('base64url');
+}
+
+function hashToken(token) {
+  return createHash('sha256').update(String(token), 'utf8').digest('hex');
+}
+
+function safeEqual(a, b) {
+  const left = Buffer.from(String(a), 'utf8');
+  const right = Buffer.from(String(b), 'utf8');
+  if (left.length !== right.length) return false;
+  return timingSafeEqual(left, right);
+}
+
+function tokenMatchesHash(storedHash, token) {
+  if (!storedHash || typeof token !== 'string' || !MOD_TOKEN_RE.test(token)) return false;
+  const hex = hashToken(token);
+  if (/^[0-9a-f]{64}$/i.test(storedHash)) {
+    return safeEqual(hex, storedHash.toLowerCase());
+  }
+  const b64u = createHash('sha256').update(token, 'utf8').digest('base64url');
+  return safeEqual(b64u, storedHash);
+}
+
+function verifyModToken(room, token) {
+  if (typeof token !== 'string' || !MOD_TOKEN_RE.test(token)) return false;
+  if (room.modHash && tokenMatchesHash(room.modHash, token)) return true;
+  if (ADMIN_TOKEN_HASH && tokenMatchesHash(ADMIN_TOKEN_HASH, token)) return true;
+  return false;
+}
+
+function formField(value) {
+  // formbody can yield an array when a field name repeats (the composer has
+  // both a JS-filled hidden field and a noscript-visible one). Take the
+  // first non-empty string.
+  if (Array.isArray(value)) {
+    const found = value.find((v) => typeof v === 'string' && v.trim());
+    return found ? found.trim() : '';
+  }
+  return typeof value === 'string' ? value.trim() : '';
+}
+
 function freshPosters(room) {
   const cutoff = Date.now() - PRESENCE_WINDOW_MS;
   let n = 0;
-  for (const [handle, ts] of room.posters) {
-    if (ts < cutoff) room.posters.delete(handle);
+  for (const [handle, poster] of room.posters) {
+    const ts = typeof poster === 'number' ? poster : poster?.ts;
+    if (!Number.isFinite(ts) || ts < cutoff) room.posters.delete(handle);
     else n += 1;
   }
   return n;
@@ -97,6 +160,58 @@ function freshPosters(room) {
 
 function presenceOf(room) {
   return room.clients.size + freshPosters(room);
+}
+
+// Public member list (safe for everyone): handles, colors, moderator flags.
+// Session ids are deliberately excluded — those go only to moderators.
+function publicMembers(room) {
+  freshPosters(room);
+  const members = [];
+  const wsHandles = new Set();
+  for (const client of room.clients) {
+    wsHandles.add(client.handle);
+    members.push({ handle: client.handle, color: client.color, mod: client.isMod === true });
+  }
+  for (const [handle, poster] of room.posters) {
+    if (wsHandles.has(handle)) continue;
+    members.push({
+      handle,
+      color: poster?.color ?? 0,
+      mod: poster?.mod === true,
+    });
+  }
+  return members;
+}
+
+// Moderator-only member list: adds the per-connection session id needed to
+// kick/ban/mute a specific socket, plus mute state.
+function modMembers(room) {
+  freshPosters(room);
+  const members = [];
+  const wsHandles = new Set();
+  for (const client of room.clients) {
+    wsHandles.add(client.handle);
+    members.push({
+      sid: client.sid,
+      handle: client.handle,
+      color: client.color,
+      mod: client.isMod === true,
+      muted: room.mutedSids.has(client.sid),
+      kind: 'ws',
+    });
+  }
+  for (const [handle, poster] of room.posters) {
+    if (wsHandles.has(handle)) continue;
+    members.push({
+      sid: null,
+      handle,
+      color: poster?.color ?? 0,
+      mod: poster?.mod === true,
+      muted: room.mutedHandles.has(handle),
+      kind: 'plain',
+    });
+  }
+  return members;
 }
 
 function roomSummaries() {
@@ -206,7 +321,10 @@ app.get('/r/:slug', async (req, reply) => {
   // identity survives reloads without any storage on the client.
   const queryHandle = typeof req.query?.h === 'string' ? req.query.h : '';
   const queryColor = Number(req.query?.c);
-  const handle = HANDLE_RE.test(queryHandle) ? queryHandle : uniqueHandle(room.handles);
+  const handle =
+    HANDLE_RE.test(queryHandle) && !isReservedHandle(queryHandle)
+      ? queryHandle
+      : uniqueHandle(room.handles);
   const color =
     Number.isInteger(queryColor) && queryColor >= 0 && queryColor < COLORS
       ? queryColor
@@ -220,6 +338,9 @@ app.get('/r/:slug', async (req, reply) => {
     handle,
     color,
     present: presenceOf(room),
+    members: publicMembers(room),
+    notice: room.notice,
+    locked: room.locked === true,
   });
 });
 
@@ -248,9 +369,17 @@ app.post('/rooms', async (req, reply) => {
   if (!rooms.has(slug) && rooms.size >= MAX_ROOMS) {
     return reply.code(503).type('text/html; charset=utf-8').send(errorPage({ onion, rooms: roomSummaries(), status: 503 }));
   }
-  if (!rooms.has(slug)) createRoom(slug);
 
-  return reply.code(303).header('location', `/r/${slug}`).send();
+  if (rooms.has(slug)) {
+    return reply.code(303).header('location', `/r/${slug}`).send();
+  }
+
+  // New room: mint the moderator token and show it exactly once. Only its
+  // hash is stored; the plaintext travels only in this response body.
+  const modToken = newModToken();
+  createRoom(slug, hashToken(modToken));
+  reply.type('text/html; charset=utf-8');
+  return reply.code(201).send(modLinkPage({ onion, rooms: roomSummaries(), slug, modToken }));
 });
 
 app.post('/api/rooms', async (req, reply) => {
@@ -262,8 +391,11 @@ app.post('/api/rooms', async (req, reply) => {
   if (rooms.has(requested)) return reply.code(409).send({ error: 'taken' });
   if (rooms.size >= MAX_ROOMS) return reply.code(503).send({ error: 'capacity' });
 
-  createRoom(requested);
-  return reply.code(201).send({ slug: requested });
+  const modToken = newModToken();
+  createRoom(requested, hashToken(modToken));
+  // modToken is returned exactly once, to the creator, so the client can put
+  // it in the URL fragment (#mod=…). It is never stored or broadcast.
+  return reply.code(201).send({ slug: requested, modToken });
 });
 
 // --- plain POST fallback (JS disabled / Safest mode) ------------------------
@@ -277,13 +409,31 @@ app.post('/r/:slug/post', async (req, reply) => {
     return notFoundPage({ onion, rooms: roomSummaries() });
   }
 
-  const handle = typeof req.body?.handle === 'string' ? req.body.handle : '';
-  const colorRaw = Number(req.body?.color);
+  const handle = formField(req.body?.handle);
+  const colorRaw = Number(formField(req.body?.color));
   const color = Number.isInteger(colorRaw) && colorRaw >= 0 && colorRaw < COLORS ? colorRaw : 0;
   const text = sanitizePlain(req.body?.text);
+  // Separate POST field carrying the moderator token (noscript-visible
+  // password input; the JS client also fills a hidden copy for its own
+  // form submissions). Verified server-side exactly like the WS auth —
+  // a supplied-but-invalid token rejects the post rather than silently
+  // posting unbadged.
+  const modToken = formField(req.body?.modtoken);
 
-  if (!HANDLE_RE.test(handle)) return reply.code(400).send();
+  if (!HANDLE_RE.test(handle) || isReservedHandle(handle)) return reply.code(400).send();
   if (!text) return reply.code(400).send();
+
+  let isMod = false;
+  if (modToken) {
+    if (!verifyModToken(room, modToken)) return reply.code(403).send();
+    isMod = true;
+  }
+
+  if (room.bannedHandles.has(handle) || room.kickedHandles.has(handle)) {
+    return reply.code(403).send();
+  }
+  if (!isMod && room.mutedHandles.has(handle)) return reply.code(403).send();
+  if (!isMod && room.locked) return reply.code(403).send();
 
   const message = {
     id: randomBytes(8).toString('base64url'),
@@ -291,10 +441,12 @@ app.post('/r/:slug/post', async (req, reply) => {
     color,
     kind: 'plain',
     text,
+    // Server-stamped only, after verification above. Never client-supplied.
+    mod: isMod,
     ts: Date.now(),
   };
   storeMessage(room, message);
-  room.posters.set(handle, message.ts);
+  room.posters.set(handle, { ts: message.ts, color, mod: isMod });
   broadcast(room, { type: 'message', message });
   broadcastPresence(room);
 
@@ -341,8 +493,16 @@ function broadcast(room, payload) {
   }
 }
 
+function sendModMembers(room) {
+  const members = modMembers(room);
+  for (const client of room.clients) {
+    if (client.isMod) send(client.ws, { type: 'mod-members', members });
+  }
+}
+
 function broadcastPresence(room) {
-  broadcast(room, { type: 'presence', n: presenceOf(room) });
+  broadcast(room, { type: 'presence', n: presenceOf(room), members: publicMembers(room) });
+  sendModMembers(room);
 }
 
 function storeMessage(room, message) {
@@ -378,7 +538,209 @@ function acceptEnvelope(input) {
   return null;
 }
 
-function attach(ws, room) {
+// ---------------------------------------------------------------------------
+// Moderation (server-enforced; every action re-checks the connection's
+// server-side isMod flag — client-supplied role fields are never trusted)
+// ---------------------------------------------------------------------------
+function destroyRoom(room) {
+  rooms.delete(room.slug);
+  for (const client of [...room.clients]) {
+    send(client.ws, { type: 'room-closed' });
+    try {
+      client.ws.close(1008, 'room closed by moderator');
+    } catch {
+      /* ignore */
+    }
+  }
+  room.clients.clear();
+  room.handles.clear();
+}
+
+function handleModAuth(client, token) {
+  const { room, ws } = client;
+  if (client.isMod) {
+    send(ws, { type: 'mod-ok', mod: true, members: modMembers(room) });
+    return;
+  }
+  if (verifyModToken(room, token)) {
+    client.isMod = true;
+    send(ws, { type: 'mod-ok', mod: true, members: modMembers(room) });
+    broadcastPresence(room); // everyone's member list gains the badge
+    return;
+  }
+  client.modStrikes += 1;
+  send(ws, { type: 'mod-denied' });
+  if (client.modStrikes >= 30) {
+    try {
+      ws.close(1008, 'moderator auth failed');
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+function sanitizeNotice(input) {
+  if (typeof input !== 'string') return '';
+  return input.replace(/\u0000/g, '').trim().slice(0, MAX_NOTICE_CHARS);
+}
+
+function resolveTarget(room, payload) {
+  const sid = typeof payload?.sid === 'string' ? payload.sid : '';
+  const handle = typeof payload?.handle === 'string' ? payload.handle : '';
+  let client = null;
+  if (sid) {
+    for (const candidate of room.clients) {
+      if (candidate.sid === sid) {
+        client = candidate;
+        break;
+      }
+    }
+  }
+  if (!client && handle) {
+    for (const candidate of room.clients) {
+      if (candidate.handle === handle) {
+        client = candidate;
+        break;
+      }
+    }
+  }
+  return { client, sid: sid || client?.sid || '', handle: handle || client?.handle || '' };
+}
+
+function handleModAction(client, payload) {
+  const { room, ws } = client;
+  if (!client.isMod) {
+    client.modStrikes += 1;
+    send(ws, { type: 'error', error: 'forbidden' });
+    if (client.modStrikes >= RATE_STRIKES) {
+      try {
+        ws.close(1008, 'moderator auth required');
+      } catch {
+        /* ignore */
+      }
+    }
+    return;
+  }
+
+  switch (payload.type) {
+    case 'mod-delete': {
+      const id = typeof payload.id === 'string' ? payload.id : '';
+      const index = room.messages.findIndex((m) => m.id === id);
+      if (index < 0) return;
+      const old = room.messages[index];
+      if (old.kind === 'removed') return;
+      // Tombstone: works on ciphertext too (deletion needs no decryption).
+      // Handle/time stay so clients show a "removed by moderator" line.
+      const tombstone = {
+        id: old.id,
+        handle: old.handle,
+        color: old.color,
+        kind: 'removed',
+        ts: old.ts,
+      };
+      room.messages[index] = tombstone;
+      broadcast(room, { type: 'deleted', id: old.id, message: tombstone });
+      return;
+    }
+
+    case 'mod-clear': {
+      room.messages = [];
+      broadcast(room, { type: 'cleared' });
+      return;
+    }
+
+    case 'mod-close': {
+      destroyRoom(room);
+      return;
+    }
+
+    case 'mod-lock': {
+      room.locked = payload.locked === true;
+      broadcast(room, { type: 'locked', locked: room.locked });
+      return;
+    }
+
+    case 'mod-notice': {
+      room.notice = sanitizeNotice(payload.text);
+      broadcast(room, { type: 'notice', notice: room.notice });
+      return;
+    }
+
+    case 'mod-kick':
+    case 'mod-ban':
+    case 'mod-mute':
+    case 'mod-unmute': {
+      const target = resolveTarget(room, payload);
+      if (target.client && target.client === client) {
+        send(ws, { type: 'error', error: 'cannot moderate yourself' });
+        return;
+      }
+
+      if (payload.type === 'mod-kick') {
+        if (target.client) {
+          send(target.client.ws, { type: 'kicked' });
+          try {
+            target.client.ws.close(1008, 'kicked by moderator');
+          } catch {
+            /* ignore */
+          }
+        } else if (target.handle) {
+          room.kickedHandles.add(target.handle);
+          room.posters.delete(target.handle);
+        }
+      } else if (payload.type === 'mod-ban') {
+        if (target.sid) room.bannedSids.add(target.sid);
+        if (target.handle) room.bannedHandles.add(target.handle);
+        if (target.client) {
+          send(target.client.ws, { type: 'banned' });
+          try {
+            target.client.ws.close(1008, 'banned by moderator');
+          } catch {
+            /* ignore */
+          }
+        }
+        if (target.handle) room.posters.delete(target.handle);
+      } else if (payload.type === 'mod-mute') {
+        if (target.sid) room.mutedSids.add(target.sid);
+        if (target.handle) room.mutedHandles.add(target.handle);
+        if (target.client) send(target.client.ws, { type: 'muted', muted: true });
+      } else {
+        if (target.sid) room.mutedSids.delete(target.sid);
+        if (target.handle) room.mutedHandles.delete(target.handle);
+        if (target.client) send(target.client.ws, { type: 'muted', muted: false });
+      }
+      broadcastPresence(room);
+      return;
+    }
+
+    default:
+      return;
+  }
+}
+
+function attach(ws, room, presentedSid = '') {
+  // A banned session presenting its old session id never gets in.
+  if (presentedSid && SID_RE.test(presentedSid) && room.bannedSids.has(presentedSid)) {
+    send(ws, { type: 'banned' });
+    try {
+      ws.close(1008, 'banned by moderator');
+    } catch {
+      /* ignore */
+    }
+    return;
+  }
+
+  let sid =
+    presentedSid && SID_RE.test(presentedSid)
+      ? presentedSid
+      : randomBytes(12).toString('base64url');
+  for (const other of room.clients) {
+    if (other.sid === sid) {
+      sid = randomBytes(12).toString('base64url');
+      break;
+    }
+  }
+
   const handle = uniqueHandle(room.handles);
   const color = randomInt(COLORS);
   const client = {
@@ -386,6 +748,9 @@ function attach(ws, room) {
     room,
     handle,
     color,
+    sid,
+    isMod: false,
+    modStrikes: 0,
     tokens: RATE_BURST,
     lastRefill: Date.now(),
     strikes: 0,
@@ -400,10 +765,18 @@ function attach(ws, room) {
     type: 'welcome',
     handle,
     color,
+    sid,
+    mod: false,
     room: room.slug,
     presence: presenceOf(room),
+    members: publicMembers(room),
+    locked: room.locked === true,
+    notice: room.notice,
     messages: room.messages.slice(-100),
   });
+  if (room.mutedSids.has(sid) || room.mutedHandles.has(handle)) {
+    send(ws, { type: 'muted', muted: true });
+  }
   broadcastPresence(room);
 
   ws.on('pong', () => {
@@ -415,13 +788,6 @@ function attach(ws, room) {
       ws.close(1003, 'text only');
       return;
     }
-    if (!refill(client)) {
-      client.strikes += 1;
-      send(ws, { type: 'error', error: 'slow down' });
-      if (client.strikes >= RATE_STRIKES) ws.close(1008, 'rate limit');
-      return;
-    }
-    client.tokens -= 1;
 
     let payload;
     try {
@@ -429,7 +795,39 @@ function attach(ws, room) {
     } catch {
       return;
     }
-    if (payload?.type !== 'send') return;
+    if (!payload || typeof payload !== 'object') return;
+
+    // Control plane first: moderator auth + actions are not billed to the
+    // chat rate-limit bucket (and are re-authorized server-side every time).
+    if (payload.type === 'auth-mod') {
+      handleModAuth(client, payload.token);
+      return;
+    }
+    if (typeof payload.type === 'string' && payload.type.startsWith('mod-')) {
+      handleModAction(client, payload);
+      return;
+    }
+    if (payload.type !== 'send') return;
+
+    const muted =
+      !client.isMod &&
+      (room.mutedSids.has(client.sid) || room.mutedHandles.has(client.handle));
+    if (muted) {
+      send(ws, { type: 'error', error: 'muted' });
+      return;
+    }
+    if (room.locked && !client.isMod) {
+      send(ws, { type: 'error', error: 'room locked' });
+      return;
+    }
+
+    if (!refill(client)) {
+      client.strikes += 1;
+      send(ws, { type: 'error', error: 'slow down' });
+      if (client.strikes >= RATE_STRIKES) ws.close(1008, 'rate limit');
+      return;
+    }
+    client.tokens -= 1;
 
     const envelope = acceptEnvelope(payload.m);
     if (!envelope) {
@@ -443,6 +841,9 @@ function attach(ws, room) {
       handle: client.handle,
       color: client.color,
       ...envelope,
+      // Server-stamped from the verified connection state only. Any
+      // client-supplied role/mod fields above are ignored by construction.
+      mod: client.isMod === true,
       ts: Date.now(),
     };
     storeMessage(room, message);
@@ -500,12 +901,14 @@ app.server.on('upgrade', (req, socket, head) => {
     return;
   }
 
+  const sid = url.searchParams.get('sid') || '';
+
   wss.handleUpgrade(req, socket, head, (ws) => {
-    wss.emit('connection', ws, req, room);
+    wss.emit('connection', ws, req, room, sid);
   });
 });
 
-wss.on('connection', (ws, _req, room) => attach(ws, room));
+wss.on('connection', (ws, _req, room, sid) => attach(ws, room, sid));
 
 // ---------------------------------------------------------------------------
 // Housekeeping

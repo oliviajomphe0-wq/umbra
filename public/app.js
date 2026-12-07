@@ -169,6 +169,16 @@
   // -------------------------------------------------------------------------
   // create room (encrypted key stays in the fragment)
   // -------------------------------------------------------------------------
+  // One-time moderator link page (form creation with JS off): copy button.
+  for (const button of document.querySelectorAll('[data-copy-target]')) {
+    button.addEventListener('click', async () => {
+      const target = document.getElementById(button.dataset.copyTarget);
+      const text = target ? target.textContent.trim() : '';
+      if (!text) return;
+      const ok = await copyText(text);
+      toast(ok ? 'moderator link copied \u2014 bookmark it somewhere private' : text);
+    });
+  }
   for (const form of document.querySelectorAll('form[data-new-room]')) {
     form.addEventListener('submit', async (event) => {
       if (event.submitter && event.submitter.disabled) {
@@ -187,6 +197,7 @@
 
       try {
         let slug = null;
+        let modToken = null;
         for (let attempt = 0; attempt < 4 && !slug; attempt += 1) {
           const candidate = randomSlug();
           const res = await fetch('/api/rooms', {
@@ -194,13 +205,24 @@
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({ slug: candidate }),
           });
-          if (res.status === 201) slug = candidate;
-          else if (res.status !== 409) throw new Error('create failed');
+          if (res.status === 201) {
+            slug = candidate;
+            try {
+              const data = await res.json();
+              if (data && typeof data.modToken === 'string') modToken = data.modToken;
+            } catch {
+              /* token-less fallback: room still works, just unmoderated */
+            }
+          } else if (res.status !== 409) throw new Error('create failed');
         }
         if (!slug) throw new Error('no slug');
 
         const secret = b64u(crypto.getRandomValues(new Uint8Array(32)));
-        location.href = `/r/${slug}#k=${secret}`;
+        // Both secrets live only in the fragment. #mod=… makes YOU the
+        // moderator of this room; bookmark this exact page. The plain
+        // invite link (Copy invite) deliberately excludes it.
+        const fragment = modToken ? `#k=${secret}&mod=${modToken}` : `#k=${secret}`;
+        location.href = `/r/${slug}${fragment}`;
       } catch {
         if (button) {
           button.disabled = false;
@@ -234,6 +256,11 @@
   const youEl = $('you-handle');
   const inviteBtn = $('copy-invite');
   const plainPill = $('unencrypted-pill');
+  const membersEl = $('members');
+  const noticeEl = $('notice');
+  const modTools = $('mod-tools');
+  const modBadgeSlot = $('mod-badge-slot');
+  const modLockBtn = $('mod-lock');
 
   const state = {
     key: null,
@@ -247,6 +274,14 @@
     closed: false,
     historyLoaded: false,
     connectTimer: 0,
+    // moderation (all server-verified; defaults are the unprivileged state)
+    modToken: null,
+    isMod: false,
+    sid: null,
+    locked: false,
+    muted: false,
+    members: [],
+    modMembers: [],
   };
 
   let renderChain = Promise.resolve();
@@ -274,6 +309,97 @@
       !!state.key ||
       state.messages.some((m) => m && m.kind === 'enc');
     plainPill.hidden = encrypted;
+  }
+
+  // --- moderation helpers ---------------------------------------------------
+  function modTokenFromHash() {
+    const match = /[#&]mod=([A-Za-z0-9_-]+)/.exec(location.hash);
+    return match ? match[1] : null;
+  }
+
+  function fillModField() {
+    const field = $('modtoken-hidden');
+    if (field && state.modToken) field.value = state.modToken;
+  }
+
+  function setNotice(text) {
+    if (!noticeEl) return;
+    noticeEl.textContent = text || '';
+    noticeEl.hidden = !text;
+  }
+
+  function setLockedPill(locked) {
+    const existing = document.getElementById('locked-pill');
+    if (locked && !existing) {
+      const pill = document.createElement('span');
+      pill.className = 'pill pill-locked';
+      pill.id = 'locked-pill';
+      pill.title = 'Only the moderator can post';
+      pill.textContent = 'LOCKED';
+      if (plainPill) plainPill.after(pill);
+    } else if (!locked && existing) {
+      existing.remove();
+    }
+  }
+
+  function updateComposerState() {
+    const modeLocked = state.mode === 'locked';
+    const roomLocked = state.locked && !state.isMod;
+    const disabled = modeLocked || roomLocked || state.muted;
+    if (input) {
+      input.disabled = disabled;
+      input.placeholder = modeLocked
+        ? 'unlock the room to write'
+        : state.muted
+          ? 'you are muted by the moderator'
+          : roomLocked
+            ? 'room locked by moderator'
+            : 'say something\u2026';
+    }
+    if (sendBtn) sendBtn.disabled = disabled;
+  }
+
+  function createModBadge() {
+    const badge = document.createElement('span');
+    badge.className = 'badge-mod';
+    badge.title = 'Verified moderator';
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.setAttribute('focusable', 'false');
+    const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    path.setAttribute('fill', 'currentColor');
+    path.setAttribute(
+      'd',
+      'M12 2.5 20 5.8v6.1c0 4.8-3.2 8.1-8 9.6-4.8-1.5-8-4.8-8-9.6V5.8L12 2.5z',
+    );
+    svg.appendChild(path);
+    badge.append(svg, document.createTextNode('MODERATOR'));
+    return badge;
+  }
+
+  function addDeleteButton(article) {
+    if (!article || article.querySelector('.msg-delete')) return;
+    const meta = article.querySelector('.msg-meta');
+    if (!meta) return;
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'msg-delete';
+    button.dataset.id = article.dataset.id || '';
+    button.textContent = 'delete';
+    meta.appendChild(button);
+  }
+
+  function refreshModUi() {
+    if (modTools) modTools.hidden = !state.isMod;
+    if (modBadgeSlot) modBadgeSlot.hidden = !state.isMod;
+    if (modLockBtn) modLockBtn.textContent = state.locked ? 'Unlock room' : 'Lock room';
+    if (state.isMod && inner) {
+      for (const article of inner.querySelectorAll('.msg[data-id]')) {
+        if (!article.classList.contains('is-removed')) addDeleteButton(article);
+      }
+    }
+    updateComposerState();
   }
 
   // --- crypto --------------------------------------------------------------
@@ -339,7 +465,7 @@
     removeEmpty();
 
     const article = document.createElement('article');
-    article.className = 'msg';
+    article.className = message.kind === 'removed' ? 'msg is-removed' : 'msg';
     article.dataset.id = message.id;
 
     const avatar = document.createElement('span');
@@ -362,7 +488,12 @@
     time.textContent = fmtTime(message.ts);
 
     const metaParts = [handle];
-    if (message.kind !== 'enc') {
+    // Badge reflects the server-stamped flag only — never anything the
+    // sending client claimed.
+    if (message.mod === true && message.kind !== 'removed') {
+      metaParts.push(createModBadge());
+    }
+    if (message.kind !== 'enc' && message.kind !== 'removed') {
       // Mirror the server-rendered tag: plaintext is visible to the relay.
       const tag = document.createElement('span');
       tag.className = 'plain-tag';
@@ -374,7 +505,12 @@
     meta.append(...metaParts);
     main.append(meta);
 
-    if (message.kind === 'enc') {
+    if (message.kind === 'removed') {
+      const removed = document.createElement('p');
+      removed.className = 'msg-text removed-text';
+      removed.textContent = 'message removed by moderator';
+      main.append(removed);
+    } else if (message.kind === 'enc') {
       if (!state.key) {
         const locked = document.createElement('p');
         locked.className = 'msg-text locked-text';
@@ -397,6 +533,7 @@
     }
 
     article.append(avatar, main);
+    if (state.isMod && message.kind !== 'removed') addDeleteButton(article);
     inner.append(article);
   }
 
@@ -457,6 +594,55 @@
     }
   }
 
+  function renderMembers() {
+    if (!membersEl) return;
+    membersEl.replaceChildren();
+    if (!state.members.length) {
+      const empty = document.createElement('span');
+      empty.className = 'members-empty';
+      empty.textContent = 'no one present yet';
+      membersEl.append(empty);
+      return;
+    }
+
+    for (const member of state.members) {
+      const chip = document.createElement('span');
+      chip.className = member.mod ? 'member-chip is-mod' : 'member-chip';
+
+      const dot = document.createElement('span');
+      dot.className = `avatar dot-${Number(member.color) || 0}`;
+      dot.setAttribute('aria-hidden', 'true');
+
+      const name = document.createElement('span');
+      name.className = 'member-handle';
+      name.textContent = String(member.handle || 'unknown');
+
+      chip.append(dot, name);
+      if (member.mod) chip.append(createModBadge());
+
+      if (state.isMod && member.handle !== state.handle) {
+        const detail = state.modMembers.find((m) => m.handle === member.handle);
+        const actions = [
+          ['kick', 'kick', false],
+          ['mute', detail && detail.muted ? 'unmute' : 'mute', false],
+          ['ban', 'ban', true],
+        ];
+        for (const [action, label, danger] of actions) {
+          const button = document.createElement('button');
+          button.type = 'button';
+          button.className = danger ? 'member-action is-danger' : 'member-action';
+          button.textContent = label;
+          button.dataset.action = action;
+          if (detail && detail.sid) button.dataset.sid = detail.sid;
+          button.dataset.handle = String(member.handle || '');
+          chip.append(button);
+        }
+      }
+
+      membersEl.append(chip);
+    }
+  }
+
   // --- locked mode ---------------------------------------------------------
   function lockRoom(message) {
     state.mode = 'locked';
@@ -468,6 +654,7 @@
     }
     if (sendBtn) sendBtn.disabled = true;
     updateEncryptionMarker();
+    updateComposerState();
   }
 
   function unlockRoom() {
@@ -480,11 +667,19 @@
     if (sendBtn) sendBtn.disabled = false;
     setBanner('');
     updateEncryptionMarker();
+    updateComposerState();
   }
 
   if (unlockBtn && unlockInput) {
     unlockBtn.addEventListener('click', async () => {
       let secret = unlockInput.value.trim();
+      // A pasted moderator link also upgrades this tab to moderator.
+      const pastedMod = /[#&]mod=([A-Za-z0-9_-]+)/.exec(secret);
+      if (pastedMod) {
+        state.modToken = pastedMod[1];
+        fillModField();
+        if (wsOpen()) sendOnSocket({ type: 'auth-mod', token: state.modToken });
+      }
       const match = /[#&](?:k|key)=([A-Za-z0-9_-]+)/.exec(secret);
       if (match) secret = match[1];
       if (!secret) {
@@ -513,7 +708,8 @@
       state.key = key;
       state.mode = 'enc';
       try {
-        history.replaceState(null, '', `#k=${secret}`);
+        const fragment = state.modToken ? `#k=${secret}&mod=${state.modToken}` : `#k=${secret}`;
+        history.replaceState(null, '', fragment);
       } catch {
         /* ignore */
       }
@@ -552,12 +748,21 @@
     setConn('', 'connecting');
 
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const socket = new WebSocket(`${proto}//${location.host}/ws?room=${encodeURIComponent(slug)}`);
+    // Reconnecting with our server-issued session id keeps bans enforceable
+    // (a banned sid is turned away) without ever involving an IP address.
+    const sidQs = state.sid ? `&sid=${encodeURIComponent(state.sid)}` : '';
+    const socket = new WebSocket(
+      `${proto}//${location.host}/ws?room=${encodeURIComponent(slug)}${sidQs}`,
+    );
     state.ws = socket;
 
     socket.addEventListener('open', () => {
       state.retry = 0;
       setConn('live', 'live');
+      // Verify moderator rights server-side; the token goes nowhere else.
+      if (state.modToken) {
+        sendOnSocket({ type: 'auth-mod', token: state.modToken });
+      }
     });
 
     socket.addEventListener('message', (event) => {
@@ -571,6 +776,14 @@
 
       if (payload.type === 'welcome') {
         if (payload.handle) setHandle(payload.handle, payload.color);
+        if (payload.sid) state.sid = payload.sid;
+        state.locked = payload.locked === true;
+        setLockedPill(state.locked);
+        setNotice(typeof payload.notice === 'string' ? payload.notice : '');
+        if (Array.isArray(payload.members)) {
+          state.members = payload.members;
+          renderMembers();
+        }
         setPresence(payload.presence);
         if (Array.isArray(payload.messages)) {
           if (!state.historyLoaded) {
@@ -595,6 +808,91 @@
 
       if (payload.type === 'presence') {
         setPresence(payload.n);
+        if (Array.isArray(payload.members)) {
+          state.members = payload.members;
+          renderMembers();
+        }
+        return;
+      }
+
+      if (payload.type === 'mod-ok') {
+        state.isMod = true;
+        if (Array.isArray(payload.members)) state.modMembers = payload.members;
+        refreshModUi();
+        renderMembers();
+        updateComposerState();
+        setBanner(
+          'moderator \u2014 bookmark this page: the #mod= link in your address bar is your only moderator key',
+        );
+        return;
+      }
+
+      if (payload.type === 'mod-denied') {
+        state.isMod = false;
+        refreshModUi();
+        setBanner('moderator token was not accepted for this room');
+        return;
+      }
+
+      if (payload.type === 'mod-members') {
+        if (Array.isArray(payload.members)) state.modMembers = payload.members;
+        renderMembers();
+        return;
+      }
+
+      if (payload.type === 'deleted' && payload.message) {
+        const index = state.messages.findIndex((m) => m.id === payload.message.id);
+        if (index >= 0) state.messages[index] = payload.message;
+        renderHistory(state.messages.slice());
+        return;
+      }
+
+      if (payload.type === 'cleared') {
+        state.messages = [];
+        renderHistory([]);
+        return;
+      }
+
+      if (payload.type === 'locked') {
+        state.locked = payload.locked === true;
+        setLockedPill(state.locked);
+        refreshModUi();
+        updateComposerState();
+        if (state.locked && !state.isMod) {
+          setBanner('room locked by moderator \u2014 only the moderator can post');
+        } else if (!state.locked && banner && banner.textContent.startsWith('room locked')) {
+          setBanner('');
+        }
+        return;
+      }
+
+      if (payload.type === 'notice') {
+        setNotice(typeof payload.notice === 'string' ? payload.notice : '');
+        return;
+      }
+
+      if (payload.type === 'muted') {
+        state.muted = payload.muted === true;
+        updateComposerState();
+        setBanner(state.muted ? 'you are muted by the moderator' : '');
+        return;
+      }
+
+      if (payload.type === 'kicked') {
+        state.closed = true;
+        setBanner('you were removed by the moderator');
+        return;
+      }
+
+      if (payload.type === 'banned') {
+        state.closed = true;
+        setBanner('you are banned from this room');
+        return;
+      }
+
+      if (payload.type === 'room-closed') {
+        state.closed = true;
+        setBanner('room closed by moderator');
         return;
       }
 
@@ -604,11 +902,26 @@
       }
 
       if (payload.type === 'error') {
-        toast(payload.error === 'slow down' ? 'slow down \u2014 one message at a time' : 'message rejected');
+        const messages = {
+          'slow down': 'slow down \u2014 one message at a time',
+          muted: 'you are muted by the moderator',
+          'room locked': 'room locked \u2014 only the moderator can post',
+          forbidden: 'moderator action rejected',
+        };
+        toast(messages[payload.error] || 'message rejected');
       }
     });
 
-    socket.addEventListener('close', () => {
+    socket.addEventListener('close', (event) => {
+      // Moderator removals are final for this tab: no auto-reconnect loop.
+      if (event && event.code === 1008) {
+        state.closed = true;
+        setConn('down', 'removed');
+        if (banner && banner.hidden) {
+          setBanner(event.reason || 'removed by moderator');
+        }
+        return;
+      }
       setConn('down', 'reconnecting');
       if (state.closed) return;
       state.retry = Math.min(state.retry + 1, 6);
@@ -686,6 +999,16 @@
         if (unlockBox) unlockBox.hidden = false;
         return;
       }
+      if (state.muted) {
+        event.preventDefault();
+        toast('you are muted by the moderator');
+        return;
+      }
+      if (state.locked && !state.isMod) {
+        event.preventDefault();
+        toast('room locked \u2014 only the moderator can post');
+        return;
+      }
 
       const text = input.value.trim();
       if (!text) {
@@ -711,21 +1034,79 @@
     setTimeout(() => input.focus({ preventScroll: true }), 80);
   }
 
+  // --- moderator toolbar + inline actions -----------------------------------
+  function sendMod(payload) {
+    if (!sendOnSocket(payload)) toast('reconnecting \u2014 moderator action not sent');
+  }
+
+  modLockBtn?.addEventListener('click', () => {
+    sendMod({ type: 'mod-lock', locked: !state.locked });
+  });
+
+  $('mod-clear')?.addEventListener('click', () => {
+    if (window.confirm('Delete all messages in this room?')) {
+      sendMod({ type: 'mod-clear' });
+    }
+  });
+
+  $('mod-close')?.addEventListener('click', () => {
+    if (window.confirm('Close this room for everyone? This cannot be undone.')) {
+      sendMod({ type: 'mod-close' });
+    }
+  });
+
+  $('mod-notice-form')?.addEventListener('submit', (event) => {
+    event.preventDefault();
+    const noticeInput = $('mod-notice-input');
+    sendMod({ type: 'mod-notice', text: noticeInput ? noticeInput.value : '' });
+  });
+
+  inner?.addEventListener('click', (event) => {
+    const button = event.target.closest ? event.target.closest('.msg-delete') : null;
+    if (!button) return;
+    sendMod({ type: 'mod-delete', id: button.dataset.id || '' });
+  });
+
+  membersEl?.addEventListener('click', (event) => {
+    const button = event.target.closest ? event.target.closest('button[data-action]') : null;
+    if (!button) return;
+    const typeByAction = {
+      kick: 'mod-kick',
+      ban: 'mod-ban',
+      mute: 'mod-mute',
+    };
+    const type = typeByAction[button.dataset.action];
+    if (!type) return;
+    const payload = { type };
+    if (button.dataset.sid) payload.sid = button.dataset.sid;
+    if (button.dataset.handle) payload.handle = button.dataset.handle;
+    sendMod(payload);
+  });
+
   // --- invite links --------------------------------------------------------
   if (inviteBtn) {
     inviteBtn.addEventListener('click', async () => {
-      const link = `${location.origin}/r/${slug}${location.hash || ''}`;
+      // The room key is part of an invite; the moderator token never is.
+      const roomKey = keyFromHash();
+      const fragment = roomKey ? `#k=${roomKey}` : '';
+      const link = `${location.origin}/r/${slug}${fragment}`;
       const ok = await copyText(link);
       if (!ok) {
         toast(link);
         return;
       }
-      toast(location.hash && state.key ? 'invite link copied' : 'link copied \u2014 no key in this link');
+      if (state.modToken) {
+        toast('invite link copied \u2014 moderator key excluded');
+      } else {
+        toast(roomKey && state.key ? 'invite link copied' : 'link copied \u2014 no key in this link');
+      }
     });
   }
 
   // --- boot ----------------------------------------------------------------
   (async () => {
+    state.modToken = modTokenFromHash();
+    fillModField();
     const secret = keyFromHash();
     if (secret) {
       try {

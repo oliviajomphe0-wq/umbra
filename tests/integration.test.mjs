@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createServer as netServer, connect as netConnect } from 'node:net';
 import { readFile } from 'node:fs/promises';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import WebSocket from 'ws';
@@ -116,6 +116,118 @@ function wsWelcome(url) {
         resolve({ ws, welcome: msg });
       }
     });
+  });
+}
+
+async function createRoomMod(base, slug) {
+  const res = await createRoom(base, slug);
+  const data = await res.json().catch(() => ({}));
+  return { res, data, slug, modToken: data.modToken };
+}
+
+// A connected WS session that records every frame and can wait for specific
+// ones. Used by the moderation tests.
+function wsSession(url) {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(url);
+    const frames = [];
+    const waiters = new Set();
+    let done = false;
+    const session = {
+      ws,
+      frames,
+      welcome: null,
+      send(obj) {
+        ws.send(JSON.stringify(obj));
+      },
+      close() {
+        try { ws.close(); } catch { /* ignore */ }
+      },
+      waitFor(pred, label = 'event', timeout = 6000) {
+        const found = frames.find(pred);
+        if (found) return Promise.resolve(found);
+        return new Promise((res, rej) => {
+          const w = { pred, resolve: (m) => { clearTimeout(w.timer); res(m); } };
+          w.timer = setTimeout(() => {
+            waiters.delete(w);
+            rej(new Error(`timeout waiting for ${label}`));
+          }, timeout);
+          waiters.add(w);
+        });
+      },
+      async expectClosed(timeout = 6000) {
+        if (ws.readyState === WebSocket.CLOSED) return;
+        await new Promise((res, rej) => {
+          const timer = setTimeout(() => rej(new Error('timeout waiting for socket close')), timeout);
+          ws.once('close', () => {
+            clearTimeout(timer);
+            res();
+          });
+        });
+      },
+    };
+    const timer = setTimeout(() => {
+      if (!done) {
+        done = true;
+        ws.terminate();
+        reject(new Error('ws welcome timeout'));
+      }
+    }, 8000);
+    ws.on('message', (data) => {
+      let msg;
+      try { msg = JSON.parse(data.toString()); } catch { return; }
+      frames.push(msg);
+      for (const w of [...waiters]) {
+        if (w.pred(msg)) {
+          waiters.delete(w);
+          w.resolve(msg);
+        }
+      }
+      if (msg.type === 'welcome' && !done) {
+        done = true;
+        clearTimeout(timer);
+        session.welcome = msg;
+        resolve(session);
+      }
+    });
+    ws.on('error', (err) => {
+      if (!done) {
+        done = true;
+        clearTimeout(timer);
+        reject(err);
+      }
+    });
+  });
+}
+
+// Connect with a (presumably banned) session id and collect whatever comes
+// back before the socket closes — expect a 'banned' frame and no welcome.
+async function collectUntilClose(url, timeout = 4000) {
+  const frames = [];
+  await new Promise((resolve) => {
+    const ws = new WebSocket(url);
+    const timer = setTimeout(() => {
+      ws.terminate();
+      resolve();
+    }, timeout);
+    ws.on('message', (data) => {
+      try { frames.push(JSON.parse(data.toString())); } catch { /* ignore */ }
+    });
+    ws.on('close', () => {
+      clearTimeout(timer);
+      resolve();
+    });
+    ws.on('error', () => { /* close follows */ });
+  });
+  return frames;
+}
+
+function postPlain(base, slug, fields) {
+  return fetch(`${base}/r/${slug}/post`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams(fields),
+    redirect: 'manual',
   });
 }
 
@@ -262,8 +374,8 @@ test('URL fragment key is never sent to the server', async () => {
     // Static guard: the client builds the websocket URL from host + slug
     // only; the key lives solely in location.hash handling.
     const appJs = await readFile(path.join(root, 'public', 'app.js'), 'utf8');
-    assert.match(appJs, /new WebSocket\(`[^`]*\/ws\?room=/);
-    assert.ok(!/new WebSocket\(`[^`]*#k=/.test(appJs), 'key must not be in the WS URL');
+    assert.match(appJs, /new WebSocket\(\s*`[^`]*\/ws\?room=/);
+    assert.ok(!/new WebSocket\(\s*`[^`]*#k=/.test(appJs), 'key must not be in the WS URL');
   } finally {
     for (const socket of sockets) socket.destroy();
     if (proxy) await new Promise((r) => proxy.close(r));
@@ -320,6 +432,291 @@ test('room cap, global websocket cap, and idle eviction', async () => {
     for (const ws of clients) {
       try { ws.close(); } catch { /* ignore */ }
     }
+    await srv.stop();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Moderation: token auth, forged-role rejection, badge, token secrecy
+// ---------------------------------------------------------------------------
+test('moderator auth verifies server-side; forged roles/badges are rejected', async () => {
+  const srv = await startServer();
+  const sessions = [];
+  try {
+    const slug = randomSlug();
+    const created = await createRoomMod(srv.base, slug);
+    assert.equal(created.res.status, 201);
+    const modToken = created.modToken;
+    assert.match(modToken, /^[A-Za-z0-9_-]{43}$/);
+
+    const bystander = await wsSession(`ws://127.0.0.1:${srv.mainPort}/ws?room=${slug}`);
+    const attacker = await wsSession(`ws://127.0.0.1:${srv.mainPort}/ws?room=${slug}`);
+    sessions.push(bystander, attacker);
+
+    // Forged role/mod/handle fields on a chat send are ignored: the server
+    // stamps its own handle and no moderator flag.
+    attacker.send({
+      type: 'send',
+      m: { p: 'forged-role-message' },
+      role: 'moderator',
+      mod: true,
+      handle: 'moderator',
+    });
+    const forged = await bystander.waitFor(
+      (f) => f.type === 'message' && f.message.text === 'forged-role-message',
+      'forged message broadcast',
+    );
+    assert.notEqual(forged.message.mod, true);
+    assert.equal(forged.message.handle, attacker.welcome.handle);
+
+    // Wrong token -> denied. The token's sha256 hash as presented token is
+    // also denied (hashes are stored, never usable as bearers).
+    attacker.send({ type: 'auth-mod', token: randomBytes(32).toString('base64url') });
+    await attacker.waitFor((f) => f.type === 'mod-denied', 'first denial');
+    const hashOfToken = createHash('sha256').update(modToken, 'utf8').digest('hex');
+    attacker.send({ type: 'auth-mod', token: hashOfToken });
+    await waitFor(
+      () => attacker.frames.filter((f) => f.type === 'mod-denied').length >= 2,
+      6000,
+      'second denial',
+    );
+
+    // A non-moderator cannot delete anything.
+    attacker.send({ type: 'mod-delete', id: forged.message.id });
+    await attacker.waitFor((f) => f.type === 'error' && f.error === 'forbidden', 'forbidden');
+    let page = await (await fetch(`${srv.base}/r/${slug}`)).text();
+    assert.ok(page.includes('forged-role-message'), 'forged delete must not remove the message');
+
+    // Real moderator authenticates; token appears in no response/broadcast.
+    const mod = await wsSession(`ws://127.0.0.1:${srv.mainPort}/ws?room=${slug}`);
+    sessions.push(mod);
+    mod.send({ type: 'auth-mod', token: modToken });
+    const ok = await mod.waitFor((f) => f.type === 'mod-ok', 'mod-ok');
+    assert.equal(ok.mod, true);
+    assert.ok(!JSON.stringify(ok).includes(modToken));
+
+    mod.send({ type: 'send', m: { p: 'mod says hi' } });
+    const modMsg = await bystander.waitFor(
+      (f) => f.type === 'message' && f.message.text === 'mod says hi',
+      'moderator message',
+    );
+    assert.equal(modMsg.message.mod, true, 'server must stamp verified moderators');
+
+    page = await (await fetch(`${srv.base}/r/${slug}`)).text();
+    assert.ok(page.includes('MODERATOR'), 'server-rendered page must show the badge');
+    assert.ok(!page.includes(modToken), 'room page must never contain the token');
+
+    for (const session of [bystander, attacker]) {
+      const wire = JSON.stringify(session.frames);
+      assert.ok(!wire.includes(modToken), 'token leaked into a non-moderator session');
+    }
+    assert.ok(!JSON.stringify(attacker.welcome).includes(modToken));
+  } finally {
+    for (const s of sessions) s.close();
+    await srv.stop();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Moderation: delete/lock/mute/kick/ban/notice/clear/close
+// ---------------------------------------------------------------------------
+test('moderator privileges work; bans stick to the session, not the IP', async () => {
+  const srv = await startServer();
+  const sessions = [];
+  const urlFor = (slug, sid) =>
+    `ws://127.0.0.1:${srv.mainPort}/ws?room=${slug}${sid ? `&sid=${encodeURIComponent(sid)}` : ''}`;
+  try {
+    const slug = randomSlug();
+    const { modToken } = await createRoomMod(srv.base, slug);
+
+    const mod = await wsSession(urlFor(slug));
+    const victim = await wsSession(urlFor(slug));
+    const bystander = await wsSession(urlFor(slug));
+    sessions.push(mod, victim, bystander);
+    mod.send({ type: 'auth-mod', token: modToken });
+    await mod.waitFor((f) => f.type === 'mod-ok', 'mod-ok');
+
+    // Delete by id -> tombstone placeholder everywhere.
+    victim.send({ type: 'send', m: { p: 'delete-me-please' } });
+    const doomed = await bystander.waitFor(
+      (f) => f.type === 'message' && f.message.text === 'delete-me-please',
+      'doomed message',
+    );
+    mod.send({ type: 'mod-delete', id: doomed.message.id });
+    await bystander.waitFor((f) => f.type === 'deleted' && f.id === doomed.message.id, 'deleted');
+    let page = await (await fetch(`${srv.base}/r/${slug}`)).text();
+    assert.ok(page.includes('message removed by moderator'));
+    assert.ok(!page.includes('delete-me-please'));
+
+    // Lock: members cannot post, the moderator still can.
+    mod.send({ type: 'mod-lock', locked: true });
+    await bystander.waitFor((f) => f.type === 'locked' && f.locked === true, 'locked');
+    victim.send({ type: 'send', m: { p: 'should-not-appear' } });
+    await victim.waitFor((f) => f.type === 'error' && f.error === 'room locked', 'lock error');
+    mod.send({ type: 'send', m: { p: 'mod while locked' } });
+    await bystander.waitFor(
+      (f) => f.type === 'message' && f.message.text === 'mod while locked',
+      'mod post while locked',
+    );
+    mod.send({ type: 'mod-lock', locked: false });
+    await bystander.waitFor((f) => f.type === 'locked' && f.locked === false, 'unlocked');
+
+    // Pinned notice reaches everyone and is server-rendered.
+    mod.send({ type: 'mod-notice', text: 'pinned: be kind' });
+    await bystander.waitFor((f) => f.type === 'notice' && f.notice === 'pinned: be kind', 'notice');
+    page = await (await fetch(`${srv.base}/r/${slug}`)).text();
+    assert.ok(page.includes('pinned: be kind'));
+
+    // Mute by session id (as listed to the moderator), then unmute.
+    const victimSid = victim.welcome.sid;
+    assert.ok(victimSid, 'welcome must carry the session id to its owner');
+    const modView = await mod.waitFor(
+      (f) => f.type === 'mod-members' && f.members.some((m) => m.sid === victimSid),
+      'mod member list',
+    );
+    assert.ok(modView);
+    mod.send({ type: 'mod-mute', sid: victimSid });
+    await victim.waitFor((f) => f.type === 'muted' && f.muted === true, 'muted notice');
+    victim.send({ type: 'send', m: { p: 'muted text' } });
+    await victim.waitFor((f) => f.type === 'error' && f.error === 'muted', 'mute error');
+    page = await (await fetch(`${srv.base}/r/${slug}`)).text();
+    assert.ok(!page.includes('muted text'));
+    mod.send({ type: 'mod-unmute', sid: victimSid });
+    await victim.waitFor((f) => f.type === 'muted' && f.muted === false, 'unmuted notice');
+
+    // Kick: socket closed, but the same person may rejoin with a fresh start.
+    mod.send({ type: 'mod-kick', sid: victimSid });
+    await victim.expectClosed();
+    assert.ok(victim.frames.some((f) => f.type === 'kicked'));
+    const victim2 = await wsSession(urlFor(slug));
+    sessions.push(victim2);
+
+    // Ban: reconnecting with the banned session id is turned away.
+    mod.send({ type: 'mod-ban', sid: victim2.welcome.sid });
+    await victim2.expectClosed();
+    const bannedFrames = await collectUntilClose(urlFor(slug, victim2.welcome.sid));
+    assert.ok(!bannedFrames.some((f) => f.type === 'welcome'), 'banned sid must not rejoin');
+    assert.ok(bannedFrames.some((f) => f.type === 'banned'));
+
+    // Clear: history wiped for everyone, including new joiners.
+    mod.send({ type: 'send', m: { p: 'clear-me' } });
+    await bystander.waitFor(
+      (f) => f.type === 'message' && f.message.text === 'clear-me',
+      'clear-me message',
+    );
+    mod.send({ type: 'mod-clear' });
+    await bystander.waitFor((f) => f.type === 'cleared', 'cleared');
+    page = await (await fetch(`${srv.base}/r/${slug}`)).text();
+    assert.ok(!page.includes('clear-me'));
+    assert.ok(!page.includes('mod while locked'));
+    const lateJoiner = await wsSession(urlFor(slug));
+    sessions.push(lateJoiner);
+    assert.equal(lateJoiner.welcome.messages.length, 0);
+
+    // Close: room disappears, sockets drop.
+    mod.send({ type: 'mod-close' });
+    await bystander.waitFor((f) => f.type === 'room-closed', 'room-closed');
+    await bystander.expectClosed();
+    const gone = await fetch(`${srv.base}/r/${slug}`);
+    assert.equal(gone.status, 404);
+  } finally {
+    for (const s of sessions) s.close();
+    await srv.stop();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Moderation: reserved handle + no-JS badged posts
+// ---------------------------------------------------------------------------
+test('reserved moderator handle is blocked; no-JS mod posts are badged', async () => {
+  const srv = await startServer();
+  try {
+    const slug = randomSlug();
+    const { modToken } = await createRoomMod(srv.base, slug);
+    const badgeCount = (html) => html.split('badge-mod').length - 1;
+
+    for (const handle of ['moderator', 'the-moderator']) {
+      const res = await postPlain(srv.base, slug, {
+        handle,
+        color: '1',
+        text: `reserved-${handle}`,
+      });
+      assert.equal(res.status, 400, `handle ${handle} must be rejected`);
+    }
+
+    // Forged no-JS badge attempt: invalid token -> rejected outright.
+    const forged = await postPlain(srv.base, slug, {
+      handle: 'quiet-moth',
+      color: '1',
+      text: 'forged badge text',
+      modtoken: randomBytes(32).toString('base64url'),
+    });
+    assert.equal(forged.status, 403);
+    let page = await (await fetch(`${srv.base}/r/${slug}`)).text();
+    assert.ok(!page.includes('forged badge text'));
+    assert.equal(badgeCount(page), 1, 'only the hidden header slot may carry the badge class');
+
+    // Genuine no-JS moderator post: badged by the server.
+    const legit = await postPlain(srv.base, slug, {
+      handle: 'amber-fern',
+      color: '2',
+      text: 'mod plain hello',
+      modtoken: modToken,
+    });
+    assert.equal(legit.status, 303);
+    page = await (await fetch(`${srv.base}/r/${slug}`)).text();
+    assert.ok(page.includes('mod plain hello'));
+    assert.ok(page.includes('MODERATOR'));
+    assert.ok(badgeCount(page) >= 2, 'message + member chip must be badged');
+    assert.ok(!page.includes(modToken), 'page must never contain the token');
+
+    // Ordinary posts stay unbadged.
+    const plain = await postPlain(srv.base, slug, {
+      handle: 'quiet-moth',
+      color: '1',
+      text: 'plain member hello',
+    });
+    assert.equal(plain.status, 303);
+    page = await (await fetch(`${srv.base}/r/${slug}`)).text();
+    assert.ok(page.includes('plain member hello'));
+  } finally {
+    await srv.stop();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Moderation: optional instance admin token
+// ---------------------------------------------------------------------------
+test('UMBRA_ADMIN_TOKEN_HASH grants moderator rights in every room', async () => {
+  const adminToken = randomBytes(32).toString('base64url');
+  const adminHash = createHash('sha256').update(adminToken, 'utf8').digest('hex');
+  const srv = await startServer({ UMBRA_ADMIN_TOKEN_HASH: adminHash });
+  const sessions = [];
+  try {
+    const slug = randomSlug();
+    const { modToken } = await createRoomMod(srv.base, slug);
+    assert.ok(modToken && modToken !== adminToken);
+
+    const poster = await wsSession(`ws://127.0.0.1:${srv.mainPort}/ws?room=${slug}`);
+    sessions.push(poster);
+    poster.send({ type: 'send', m: { p: 'admin-delete-me' } });
+    const posted = await poster.waitFor(
+      (f) => f.type === 'message' && f.message.text === 'admin-delete-me',
+      'posted message',
+    );
+
+    const admin = await wsSession(`ws://127.0.0.1:${srv.mainPort}/ws?room=${slug}`);
+    sessions.push(admin);
+    admin.send({ type: 'auth-mod', token: adminToken });
+    await admin.waitFor((f) => f.type === 'mod-ok', 'admin mod-ok');
+
+    admin.send({ type: 'mod-delete', id: posted.message.id });
+    await poster.waitFor((f) => f.type === 'deleted', 'admin delete');
+    const page = await (await fetch(`${srv.base}/r/${slug}`)).text();
+    assert.ok(page.includes('message removed by moderator'));
+    assert.ok(!page.includes(adminToken));
+  } finally {
+    for (const s of sessions) s.close();
     await srv.stop();
   }
 });

@@ -22,6 +22,18 @@ function fmtUtc(ts) {
   return `${String(d.getUTCHours()).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')}`;
 }
 
+// Server-stamped moderator badge. Only ever emitted when the server itself
+// verified the connection/post (message.mod === true) — never from client
+// input.
+export function modBadgeHtml() {
+  return `<span class="badge-mod" title="Verified moderator"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path fill="currentColor" d="M12 2.5 20 5.8v6.1c0 4.8-3.2 8.1-8 9.6-4.8-1.5-8-4.8-8-9.6V5.8L12 2.5z"/></svg>MODERATOR</span>`;
+}
+
+function memberChipHtml(member) {
+  const badge = member.mod ? ` ${modBadgeHtml()}` : '';
+  return `<span class="member-chip${member.mod ? ' is-mod' : ''}"><span class="avatar dot-${Number(member.color) || 0}" aria-hidden="true"></span><span class="member-handle">${esc(member.handle)}</span>${badge}</span>`;
+}
+
 export function markSvg() {
   return `<svg class="mark" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
   <circle cx="12" cy="12" r="10" fill="none" stroke="currentColor" stroke-opacity="0.22" stroke-width="1.2"/>
@@ -167,6 +179,19 @@ export function landingPage({ onion, rooms }) {
 }
 
 function messageHtml(m) {
+  if (m.kind === 'removed') {
+    return `<article class="msg is-removed" data-id="${esc(m.id)}">
+  <span class="avatar dot-${Number(m.color) || 0}" aria-hidden="true"></span>
+  <div class="msg-main">
+    <div class="msg-meta">
+      <span class="handle">${esc(m.handle)}</span>
+      <time class="msg-time" data-ts="${Number(m.ts)}" datetime="${new Date(Number(m.ts)).toISOString()}">${fmtUtc(m.ts)} UTC</time>
+    </div>
+    <p class="msg-text removed-text">message removed by moderator</p>
+  </div>
+</article>`;
+  }
+
   const locked = m.kind === 'enc';
   const text = locked
     ? '<p class="msg-text locked-text">encrypted message \u2014 open the invite link with its key</p>'
@@ -174,11 +199,13 @@ function messageHtml(m) {
   // Plaintext (no-JS fallback) messages are visible to the server; say so on
   // every single one, not just in a banner you can scroll past.
   const plainTag = locked ? '' : ' <span class="plain-tag" title="This message was not encrypted">UNENCRYPTED</span>';
+  // Badge is added here, server-side, only from the server-stamped flag.
+  const modBadge = m.mod === true ? ` ${modBadgeHtml()}` : '';
   return `<article class="msg" data-id="${esc(m.id)}">
   <span class="avatar dot-${Number(m.color) || 0}" aria-hidden="true"></span>
   <div class="msg-main">
     <div class="msg-meta">
-      <span class="handle">${esc(m.handle)}</span>${plainTag}
+      <span class="handle">${esc(m.handle)}</span>${modBadge}${plainTag}
       <time class="msg-time" data-ts="${Number(m.ts)}" datetime="${new Date(Number(m.ts)).toISOString()}">${fmtUtc(m.ts)} UTC</time>
     </div>
     ${text}
@@ -186,7 +213,7 @@ function messageHtml(m) {
 </article>`;
 }
 
-export function roomPage({ onion, rooms, room, handle, color, present }) {
+export function roomPage({ onion, rooms, room, handle, color, present, members = [], notice = '', locked = false }) {
   const recent = room.messages.slice(-80);
   // Persistent UNENCRYPTED marker in the header.
   // - Server-rendered visible by default: with JS off it stays, which is the
@@ -195,6 +222,15 @@ export function roomPage({ onion, rooms, room, handle, color, present }) {
   //   client hides it as soon as it derives a key / sees encrypted history.
   const hasEncrypted = room.messages.some((m) => m.kind === 'enc');
   const plainPill = `<span class="pill pill-warn" id="unencrypted-pill" title="Messages here are visible to the server"${hasEncrypted ? ' hidden' : ''}>UNENCRYPTED</span>`;
+  const lockedPill = locked
+    ? '<span class="pill pill-locked" id="locked-pill" title="Only the moderator can post">LOCKED</span>'
+    : '';
+  const membersHtml = members.length
+    ? members.map(memberChipHtml).join('')
+    : '<span class="members-empty">no one present yet</span>';
+  const noticeHtml = notice
+    ? `<div class="notice" id="notice">${esc(notice)}</div>`
+    : '<div class="notice" id="notice" hidden></div>';
   const messageList = recent.length
     ? recent.map(messageHtml).join('\n')
     : '<div class="empty-room" id="empty-room"><span class="empty-mark"></span><p>this room is quiet.<br><span>say the first thing.</span></p></div>';
@@ -206,6 +242,8 @@ export function roomPage({ onion, rooms, room, handle, color, present }) {
       <h1 class="room-title">${esc(room.slug)}</h1>
       <span class="pill live"><span class="pill-dot"></span><span id="presence">${present}</span>&nbsp;present</span>
       ${plainPill}
+      ${lockedPill}
+      <span id="mod-badge-slot" hidden>${modBadgeHtml()}</span>
       <span class="pill mono">24h ttl</span>
     </div>
     <div class="room-actions">
@@ -215,6 +253,25 @@ export function roomPage({ onion, rooms, room, handle, color, present }) {
   </header>
 
   <div class="banner" id="banner" hidden></div>
+
+  ${noticeHtml}
+
+  <div class="members" id="members-bar">
+    <span class="members-label">Present</span>
+    <span class="members-list" id="members">${membersHtml}</span>
+  </div>
+
+  <div class="mod-tools" id="mod-tools" hidden>
+    <span class="mod-tools-title">Moderator</span>
+    <button class="btn btn-ghost btn-sm" id="mod-lock" type="button">Lock room</button>
+    <button class="btn btn-ghost btn-sm" id="mod-clear" type="button">Clear messages</button>
+    <button class="btn btn-ghost btn-sm btn-danger" id="mod-close" type="button">Close room</button>
+    <form class="mod-notice-form" id="mod-notice-form">
+      <input class="input mod-notice-input" id="mod-notice-input" type="text" maxlength="500" autocomplete="off" spellcheck="false" placeholder="pinned notice (blank clears)">
+      <button class="btn btn-ghost btn-sm" type="submit">Set notice</button>
+    </form>
+    <span class="mod-tools-hint">per-message delete + member actions appear inline for you only</span>
+  </div>
 
   <noscript>
     <div class="noscript-warn">JavaScript is off. The plain form below still works, but messages posted this way are <strong>unencrypted</strong>, encrypted history stays locked, and this page reloads every 15 seconds (clearing an unsent draft).</div>
@@ -241,6 +298,10 @@ export function roomPage({ onion, rooms, room, handle, color, present }) {
     <form class="composer" id="composer" method="post" action="/r/${esc(room.slug)}/post">
       <input type="hidden" name="handle" value="${esc(handle)}">
       <input type="hidden" name="color" value="${Number(color) || 0}">
+      <input type="hidden" name="modtoken" id="modtoken-hidden" value="">
+      <noscript>
+        <input class="input modtoken-input" type="password" name="modtoken" autocomplete="off" spellcheck="false" placeholder="moderator token (optional — paste from your moderator link to post with a badge)">
+      </noscript>
       <textarea id="input" name="text" rows="1" maxlength="2000" placeholder="say something\u2026" autocomplete="off" spellcheck="false" required></textarea>
       <div class="composer-bar">
         <span class="you" id="you"><span class="avatar dot-${Number(color) || 0}" aria-hidden="true"></span><span id="you-handle">${esc(handle)}</span></span>
@@ -263,6 +324,41 @@ export function roomPage({ onion, rooms, room, handle, color, present }) {
     bodyClass: 'page-room',
     dataRoom: room.slug,
     head: `<meta http-equiv="refresh" content="15;url=/r/${esc(room.slug)}?h=${encodeURIComponent(handle)}&amp;c=${Number(color) || 0}" id="nojs-refresh">`,
+  });
+}
+
+// Shown exactly once, immediately after form-based room creation. The
+// moderator token rides in the link fragment (#mod=…), so following the
+// link never sends it to the server. Bookmark it: if it is lost, moderator
+// powers for this room are lost with it (the server keeps only a hash).
+export function modLinkPage({ onion, rooms, slug, modToken }) {
+  const link = `/r/${esc(slug)}#mod=${esc(modToken)}`;
+  const body = `<main class="landing">
+  <div class="landing-inner">
+    <div class="eyebrow"><span class="eyebrow-dot"></span>room created</div>
+    <h1 class="hero-title">your room,<br><span class="accent">your keys.</span></h1>
+    <p class="lede">You are the moderator of <code>#${esc(slug)}</code>. This private link is the
+    <strong>only</strong> copy of your moderator token — it is shown once and cannot be
+    recovered. Bookmark it now, somewhere private.</p>
+    <div class="mod-link-box">
+      <a class="mod-link" id="mod-link" href="${link}">/r/${esc(slug)}#mod=${esc(modToken)}</a>
+      <button class="btn btn-primary btn-sm" id="copy-mod-link" type="button" data-copy-target="mod-link">Copy moderator link</button>
+    </div>
+    <p class="hero-note">opening it proves you hold the token without ever sending it in a URL;
+    do not share this link — anyone with it can moderate as you. the ordinary invite
+    (with no <code>#mod=</code>) is separate: use “Copy invite” inside the room.</p>
+    <div class="hero-actions">
+      <a class="btn btn-primary btn-lg" href="${link}">Open the room as moderator</a>
+    </div>
+  </div>
+</main>`;
+
+  return layout({
+    title: 'moderator link \u00b7 umbra',
+    onion,
+    rooms,
+    body,
+    bodyClass: 'page-landing',
   });
 }
 
