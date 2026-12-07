@@ -1026,3 +1026,102 @@ test('lobby is the default public plaintext room with nickname identity', async 
     await srv.stop();
   }
 });
+
+// ---------------------------------------------------------------------------
+// Lobby presence: every join/leave/nick-change/reconnect reaches everyone
+// ---------------------------------------------------------------------------
+test('lobby presence stays consistent for 3 then 5 clients, nick change, reconnect', async () => {
+  const srv = await startServer();
+  const sessions = [];
+  const urlFor = (qs = '') => `ws://127.0.0.1:${srv.mainPort}/ws?room=lobby${qs}`;
+  const lastPresence = (c) => [...c.frames].reverse().find((f) => f.type === 'presence');
+  const expectAll = (clients, names, label) =>
+    waitFor(
+      () =>
+        clients.every((c) => {
+          const p = lastPresence(c);
+          return (
+            p &&
+            p.n === names.length &&
+            p.members.length === names.length &&
+            names.every((n) => p.members.some((m) => m.handle === n))
+          );
+        }),
+      8000,
+      label,
+    );
+  try {
+    // Sequential joins: after each join, ALL connected clients (including
+    // the joiner, via welcome + presence) see the full member list.
+    const a = await wsSession(urlFor('&nick=alice'));
+    sessions.push(a);
+    assert.equal(a.welcome.nickStatus, 'ok');
+    assert.ok(
+      a.welcome.members.some((m) => m.handle === 'alice'),
+      'joiner welcome must include itself',
+    );
+    await expectAll([a], ['alice'], 'a sees itself');
+
+    const b = await wsSession(urlFor('&nick=bob22'));
+    sessions.push(b);
+    assert.equal(b.welcome.members.length, 2);
+    await expectAll([a, b], ['alice', 'bob22'], 'both see each other after b joins');
+
+    const c = await wsSession(urlFor('&nick=carol'));
+    sessions.push(c);
+    assert.equal(c.welcome.members.length, 3, 'third joiner welcome lists everyone incl. itself');
+    assert.ok(c.welcome.members.some((m) => m.handle === 'carol'));
+    await expectAll([a, b, c], ['alice', 'bob22', 'carol'], 'all three after c joins');
+
+    // Simultaneous joins (4th + 5th): everyone converges on the full list.
+    const [d, e] = await Promise.all([
+      wsSession(urlFor('&nick=dave')),
+      wsSession(urlFor('&nick=erin')),
+    ]);
+    sessions.push(d, e);
+    const five = ['alice', 'bob22', 'carol', 'dave', 'erin'];
+    await expectAll([a, b, c, d, e], five, 'all five after simultaneous joins');
+
+    // Nick change propagates to every member list.
+    a.send({ type: 'set-nick', nick: 'alice2' });
+    await a.waitFor((f) => f.type === 'nick-ok' && f.handle === 'alice2', 'nick-ok');
+    await expectAll(
+      [a, b, c, d, e],
+      ['alice2', 'bob22', 'carol', 'dave', 'erin'],
+      'all see the nick change',
+    );
+
+    // Leave propagates, then reconnect (same sid + nick) rejoins visibly.
+    b.close();
+    await b.expectClosed();
+    await waitFor(async () => {
+      const h = await (await fetch(`http://127.0.0.1:${srv.healthPort}/health`)).json();
+      return h.connections === 4;
+    }, 6000, 'b fully gone server-side');
+    await expectAll([a, c, d, e], ['alice2', 'carol', 'dave', 'erin'], 'all see b leave');
+
+    const b2 = await wsSession(
+      urlFor(`&nick=bob22&sid=${encodeURIComponent(b.welcome.sid)}`),
+    );
+    sessions.push(b2);
+    assert.equal(b2.welcome.handle, 'bob22');
+    assert.equal(b2.welcome.members.length, 5, 'rejoiner welcome lists everyone incl. itself');
+    await expectAll(
+      [a, b2, c, d, e],
+      ['alice2', 'bob22', 'carol', 'dave', 'erin'],
+      'all see b reconnect',
+    );
+
+    // Static guards for the client side of the bug: disconnects must be
+    // visible, and an assigned (prefilled) nickname auto-confirms.
+    const appJs = await readFile(path.join(root, 'public', 'app.js'), 'utf8');
+    assert.ok(appJs.includes('disconnected, retrying'), 'drop must be visible in the UI');
+    assert.ok(
+      appJs.includes("payload.nickStatus === 'random'") || appJs.includes('nickStatus === \'ok\' || payload.nickStatus === \'random\''),
+      'assigned nickname must auto-confirm',
+    );
+  } finally {
+    for (const s of sessions) s.close();
+    await srv.stop();
+  }
+});

@@ -292,6 +292,7 @@
     // reload persistence (sessionStorage mirror of the fragment secrets)
     roomKey: null,
     savedColor: null,
+    nickPending: false,
   };
 
   let renderChain = Promise.resolve();
@@ -388,16 +389,19 @@
   function updateComposerState() {
     const modeLocked = state.mode === 'locked';
     const roomLocked = state.locked && !state.isMod;
-    const disabled = modeLocked || roomLocked || state.muted;
+    const nickPending = isLobby && state.nickPending;
+    const disabled = modeLocked || roomLocked || state.muted || nickPending;
     if (input) {
       input.disabled = disabled;
       input.placeholder = modeLocked
         ? 'unlock the room to write'
-        : state.muted
-          ? 'you are muted by the moderator'
-          : roomLocked
-            ? 'room locked by moderator'
-            : 'say something\u2026';
+        : nickPending
+          ? 'pick a nickname to join'
+          : state.muted
+            ? 'you are muted by the moderator'
+            : roomLocked
+              ? 'room locked by moderator'
+              : 'say something\u2026';
     }
     if (sendBtn) sendBtn.disabled = disabled;
   }
@@ -848,7 +852,21 @@
     );
     state.ws = socket;
 
+    // A handshake that hangs (slow Tor circuit, dropped connection) must
+    // not sit silent on "connecting": surface it and retry via close.
+    const openTimer = setTimeout(() => {
+      if (state.ws === socket && socket.readyState === WebSocket.CONNECTING) {
+        setConn('down', 'disconnected, retrying');
+        try {
+          socket.close();
+        } catch {
+          /* ignore */
+        }
+      }
+    }, 20_000);
+
     socket.addEventListener('open', () => {
+      clearTimeout(openTimer);
       state.retry = 0;
       setConn('live', 'live');
       // Verify moderator rights server-side; the token goes nowhere else.
@@ -869,11 +887,17 @@
       if (payload.type === 'welcome') {
         if (payload.handle) setHandle(payload.handle, payload.color);
         if (isLobby && payload.nickStatus) {
-          if (payload.nickStatus === 'ok') {
+          if (payload.nickStatus === 'ok' || payload.nickStatus === 'random') {
+            // 'random' = server assigned us a nickname on first join. That
+            // assignment IS our joined identity (already in everyone's
+            // presence list, stored by setHandle) — auto-confirm it; the
+            // gate is only for rejected nicknames.
+            state.nickPending = false;
             hideNickGate();
           } else {
-            // 'random' = no nickname presented yet; others = rejected.
-            showNickGate(payload.nickStatus === 'random' ? null : payload.nickStatus);
+            state.nickPending = true;
+            showNickGate(payload.nickStatus);
+            updateComposerState();
           }
         }
         if (payload.sid) {
@@ -919,15 +943,20 @@
       }
 
       if (payload.type === 'nick-ok') {
+        state.nickPending = false;
         hideNickGate();
         setHandle(payload.handle, payload.color);
+        updateComposerState();
         return;
       }
 
       if (payload.type === 'nick-error') {
         const error = payload.error || 'invalid';
-        if (isLobby) showNickGate(error);
-        else toast(nickErrorText(error));
+        if (isLobby) {
+          state.nickPending = true;
+          showNickGate(error);
+          updateComposerState();
+        } else toast(nickErrorText(error));
         if (nickInput) nickInput.value = state.handle;
         return;
       }
@@ -1039,7 +1068,7 @@
         }
         return;
       }
-      setConn('down', 'reconnecting');
+      setConn('down', 'disconnected, retrying');
       if (state.closed) return;
       state.retry = Math.min(state.retry + 1, 6);
       const delay = Math.min(1000 * 2 ** (state.retry - 1), 15000);
@@ -1047,6 +1076,7 @@
     });
 
     socket.addEventListener('error', () => {
+      setConn('down', 'disconnected, retrying');
       try {
         socket.close();
       } catch {

@@ -270,8 +270,8 @@ export function roomPage({ onion, rooms, room, handle, color, present, members =
 
   ${isLobby ? `<div class="nick-gate" id="nick-gate" hidden>
     <div class="nick-gate-copy">
-      <strong>Choose a nickname for the lobby</strong>
-      <span>2\u201320 characters \u00b7 letters, numbers, dash, underscore \u00b7 no account, no password</span>
+      <strong>Pick a nickname to join the lobby</strong>
+      <span>until you do, you are not fully in the room \u2014 2\u201320 characters \u00b7 letters, numbers, dash, underscore \u00b7 no account, no password</span>
     </div>
     <div class="nick-gate-row">
       <input class="input nick-gate-input mono" id="nick-gate-input" type="text" maxlength="20" autocomplete="off" spellcheck="false" placeholder="your nickname">
