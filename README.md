@@ -78,12 +78,15 @@ screen, paste/type each line, and press **Enter** after each one:
 
 ```
 pkg install -y git
-git clone https://github.com/YOUR-GITHUB-NAME/umbra.git
+git clone https://github.com/oliviajomphe0-wq/umbra.git
 cd umbra
 bash scripts/termux-setup.sh
 ```
 
-(Replace `YOUR-GITHUB-NAME` with the GitHub username that owns this repository.)
+(The repository is private. When GitHub asks for a password during clone, paste a
+personal access token instead: on github.com go to Settings → Developer settings →
+Personal access tokens → Tokens (classic), generate one with the `repo` box ticked,
+and paste it as the password. Your normal GitHub password will not work.)
 
 These install Git, download Umbra, then install Node.js, Tor and `age`, and set everything up.
 The first run can take a few minutes — you will see lots of scrolling text and the battery may
