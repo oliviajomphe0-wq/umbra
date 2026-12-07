@@ -145,12 +145,20 @@ live in `~/.umbra/tor/` on the phone. Wipe everything by deleting the `umbra` fo
 
 ## Using it
 
-- **Create a room** — every room gets a random 12-character slug. With JS enabled the browser
-  also generates a 32-byte room key and puts it in the URL fragment (`#k=…`).
+- **Lobby (the default)** — opening the onion address lands in the permanent public lobby
+  (`/r/lobby`): no invite, no key, plaintext messages labeled **PUBLIC · not end-to-end
+  encrypted** in the header. You pick a nickname (2–20 chars, letters/numbers/dash/underscore,
+  unique in the room, `moderator`-like names reserved) with a Random button; it's kept in
+  `sessionStorage` only. Lobby messages still expire after 24 hours.
+- **Create private room** — every private room gets a random 12-character slug and is
+  encrypted end-to-end: with JS enabled the browser generates a 32-byte room key in the URL
+  fragment (`#k=…`), and the server **rejects plaintext in private rooms outright** (relay
+  and form post alike) — there is no downgrade path. The lobby is the only plaintext space.
 - **Invite** — the room header's *Copy invite* button copies the full link, key included.
   Anyone with the link can read and write. Anyone without the key sees ciphertext.
-- **Identity** — no accounts. Each session gets a server-assigned `adjective-noun` handle and a
-  color dot. It exists only in memory and disappears with the socket/page.
+- **Identity** — no accounts. Private-room sessions get a server-assigned `adjective-noun`
+  handle and a color dot; lobby sessions use your chosen nickname. Both exist only in
+  memory/tab storage and disappear with the socket/page.
 - **Presence** — the header shows "N present" (live WebSocket clients plus no-JS posters seen in
   the last two minutes).
 - **Ephemerality** — messages expire 24 hours after they arrive; a sweeper runs every minute.
@@ -207,13 +215,31 @@ echo "$TOKEN"   # save this safely — it is shown once
 printf %s "$TOKEN" | sha256sum   # put this hex value in UMBRA_ADMIN_TOKEN_HASH
 ```
 
-Append `&mod=$TOKEN` to any room link to act as admin there. Unset = no instance admin.
+Append `&mod=$TOKEN` to any room link (including `/r/lobby#mod=$TOKEN`) to act as admin
+there, with the MODERATOR badge. Unset = no instance admin — per-room moderator tokens
+still work as before. This option exists and is tested (admin in lobby + private rooms).
+
+On **Termux (phone)**, the start script reads the hash from a file, so no env juggling is
+needed — once, in Termux:
+
+```bash
+TOKEN=$(node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))")
+echo "$TOKEN"   # save this admin token safely — shown once
+printf %s "$TOKEN" | sha256sum | cut -d' ' -f1 > ~/.umbra/admin-token-hash
+bash scripts/termux-start.sh   # picks the file up automatically
+```
+
+With Docker, pass `-e UMBRA_ADMIN_TOKEN_HASH=…` (or set it in the compose environment) the
+same way. Removing the file/env and restarting turns the instance admin off.
 
 ---
 
 ## Encryption
 
-The server relays ciphertext and never sees the room key.
+The server relays ciphertext and never sees the room key. Private rooms are
+ciphertext-only — the relay and the form endpoint both reject plaintext there — while the
+lobby is plaintext-only and rejects ciphertext. The two kinds cannot downgrade into
+each other.
 
 1. The secret is 32 random bytes, base64url-encoded, placed after `#` in the URL. Browsers do
    not send fragments to servers, and `Referrer-Policy: no-referrer` is set as a second guard.
@@ -234,16 +260,17 @@ portable copy. Losing both loses the room's history for you.
 ### JavaScript-off fallback (Tor Browser "Safest")
 
 With JS disabled there is no WebCrypto, so the fallback is a server-rendered page with a plain
-`POST` form and a 15-second meta refresh. **Messages posted through that form are unencrypted
-and visible to the server.** Encrypted history appears only as placeholders while JS is off.
-The page renders a `<noscript>` warning saying exactly this; use Standard mode when you want
-end-to-end encryption.
+`POST` form and a 15-second meta refresh. That form can only post to the **lobby** — private
+rooms reject plaintext server-side, so JS-off users get placeholders there and should use the
+lobby or turn JS back on. **Lobby messages are unencrypted and visible to the server and to
+every visitor.** The page renders a `<noscript>` warning saying exactly this; use Standard
+mode when you want end-to-end encryption.
 
-So there is no ambiguity about which mode you are in, the no-JS page shows a persistent
-**UNENCRYPTED** marker in the room header, and every plaintext message carries its own
-UNENCRYPTED tag. With JS enabled the header marker disappears as soon as the room is
-end-to-end encrypted (key present or ciphertext history); plaintext messages keep their tag
-either way.
+So there is no ambiguity about which mode you are in: private-room pages show a persistent
+**UNENCRYPTED** marker in the header (and a per-message tag on any plaintext), while the
+lobby shows one **PUBLIC · not end-to-end encrypted** header label and no per-message tags.
+With JS enabled the private-room header marker disappears as soon as the room is
+end-to-end encrypted (key present or ciphertext history).
 
 The fallback keeps a stable handle across refreshes by carrying it in the refresh URL
 (`?h=…&c=…`). Unsent drafts are cleared by each refresh. Moderators in no-JS mode paste the
@@ -278,7 +305,8 @@ the token.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| `GET` | `/` | landing page + room directory |
+| `GET` | `/` | redirect to the public lobby (`/r/lobby`) |
+| `GET` | `/welcome` | landing page + room directory |
 | `GET` | `/r/:slug` | room page (JS client; server-rendered fallback) |
 | `POST` | `/rooms` | create room from a plain form |
 | `POST` | `/api/rooms` | create room from JS (`{ "slug": "..." }`) |
@@ -477,6 +505,12 @@ knowing which is which matters more than the marketing version.
   moderator is trusted for *availability and room hygiene*, not for secrecy; if the creator’s
   bookmarked link contains both fragments, that one link is both keys, and losing it loses
   both. (The optional instance-admin token is broader still: one leak moderates every room.)
+- **The lobby is public plaintext.** Everyone who can reach the onion address can read it,
+  and the server sees every message in the clear — the header says so, but treat anything
+  posted there as published. Lobby nicknames are unauthenticated cosmetics: anyone can take
+  a free nickname, and uniqueness only holds among currently-present users, so a nickname
+  proves nothing about who someone is (the server-stamped MODERATOR badge, backed by a token
+  hash, remains the only verified mark).
 - **Room enumeration.** The landing page lists live room slugs to any visitor. Slugs are
   12 random characters, so they are not trivially guessable, but "knowing the address" should
   not be treated as secrecy for a room's existence.

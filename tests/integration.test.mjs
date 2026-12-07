@@ -246,8 +246,12 @@ test('health is loopback-only and absent from the Tor-forwarded port', async () 
     assert.equal(payload.ok, true);
     assert.equal(typeof payload.connections, 'number');
 
-    const home = await fetch(`${srv.base}/`);
-    assert.equal(home.status, 200);
+    const home = await fetch(`${srv.base}/`, { redirect: 'manual' });
+    assert.equal(home.status, 303);
+    assert.equal(home.headers.get('location'), '/r/lobby');
+    const followed = await fetch(`${srv.base}/`);
+    assert.equal(followed.status, 200);
+    assert.ok(followed.url.endsWith('/r/lobby'), 'opening the onion address lands in the lobby');
 
     const torrc = await readFile(path.join(root, 'tor', 'torrc'), 'utf8');
     assert.match(torrc, /HiddenServicePort\s+80\s+app:3000/);
@@ -259,20 +263,19 @@ test('health is loopback-only and absent from the Tor-forwarded port', async () 
 });
 
 // ---------------------------------------------------------------------------
-// (a) TTL expiry (+ UNENCRYPTED markers on the no-JS path)
+// (a) TTL expiry in the lobby (+ PUBLIC header label, no per-message tag)
 // ---------------------------------------------------------------------------
-test('messages expire after TTL and plaintext is marked UNENCRYPTED', async () => {
+test('messages expire after TTL in the public lobby', async () => {
   const srv = await startServer({
     UMBRA_TTL_MS: '500',
     UMBRA_SWEEP_MS: '100',
     UMBRA_ROOM_IDLE_MS: '500',
   });
   try {
-    const slug = randomSlug();
-    assert.equal((await createRoom(srv.base, slug)).status, 201);
+    const slug = 'lobby';
 
     const emptyPage = await (await fetch(`${srv.base}/r/${slug}`)).text();
-    assert.match(emptyPage, /id="unencrypted-pill"[^>]*>UNENCRYPTED</);
+    assert.match(emptyPage, /id="public-pill"[^>]*>PUBLIC . not end-to-end encrypted</);
 
     const post = await fetch(`${srv.base}/r/${slug}/post`, {
       method: 'POST',
@@ -288,13 +291,18 @@ test('messages expire after TTL and plaintext is marked UNENCRYPTED', async () =
 
     const page = await (await fetch(`${srv.base}/r/${slug}`)).text();
     assert.ok(page.includes('plain-hello-ttl'));
-    const markers = page.split('UNENCRYPTED').length - 1;
-    assert.ok(markers >= 2, `expected header + per-message markers, found ${markers}`);
+    assert.equal(
+      page.split('plain-tag').length - 1,
+      0,
+      'lobby labels the room once in the header, not per message',
+    );
 
     await waitFor(async () => {
       const res = await fetch(`${srv.base}/r/${slug}`);
-      return res.status === 404;
-    }, 8000, 'room to expire after TTL');
+      assert.equal(res.status, 200, 'lobby room itself is permanent');
+      const body = await res.text();
+      return !body.includes('plain-hello-ttl');
+    }, 8000, 'message to expire after TTL');
   } finally {
     await srv.stop();
   }
@@ -306,8 +314,7 @@ test('messages expire after TTL and plaintext is marked UNENCRYPTED', async () =
 test('websocket sends are rate limited', async () => {
   const srv = await startServer();
   try {
-    const slug = randomSlug();
-    assert.equal((await createRoom(srv.base, slug)).status, 201);
+    const slug = 'lobby';
 
     const { ws } = await wsWelcome(`ws://127.0.0.1:${srv.mainPort}/ws?room=${slug}`);
     let accepted = 0;
@@ -440,14 +447,15 @@ test('room cap, global websocket cap, and idle eviction', async () => {
 // Moderation: token auth, forged-role rejection, badge, token secrecy
 // ---------------------------------------------------------------------------
 test('moderator auth verifies server-side; forged roles/badges are rejected', async () => {
-  const srv = await startServer();
+  const adminToken = randomBytes(32).toString('base64url');
+  const adminHash = createHash('sha256').update(adminToken, 'utf8').digest('hex');
+  const srv = await startServer({ UMBRA_ADMIN_TOKEN_HASH: adminHash });
   const sessions = [];
   try {
-    const slug = randomSlug();
-    const created = await createRoomMod(srv.base, slug);
-    assert.equal(created.res.status, 201);
-    const modToken = created.modToken;
-    assert.match(modToken, /^[A-Za-z0-9_-]{43}$/);
+    // Forged-role checks run in the lobby (plaintext room, admin-moderated);
+    // token secrecy below uses the admin token.
+    const slug = 'lobby';
+    const modToken = adminToken;
 
     const bystander = await wsSession(`ws://127.0.0.1:${srv.mainPort}/ws?room=${slug}`);
     const attacker = await wsSession(`ws://127.0.0.1:${srv.mainPort}/ws?room=${slug}`);
@@ -511,6 +519,41 @@ test('moderator auth verifies server-side; forged roles/badges are rejected', as
       assert.ok(!wire.includes(modToken), 'token leaked into a non-moderator session');
     }
     assert.ok(!JSON.stringify(attacker.welcome).includes(modToken));
+
+    // Private-room segment: plaintext is rejected server-side even from the
+    // moderator; ciphertext relays, is badged, and deletes by id.
+    const pSlug = randomSlug();
+    const { modToken: pToken } = await createRoomMod(srv.base, pSlug);
+    const pMod = await wsSession(`ws://127.0.0.1:${srv.mainPort}/ws?room=${pSlug}`);
+    const pWatch = await wsSession(`ws://127.0.0.1:${srv.mainPort}/ws?room=${pSlug}`);
+    sessions.push(pMod, pWatch);
+    pMod.send({ type: 'auth-mod', token: pToken });
+    await pMod.waitFor((f) => f.type === 'mod-ok', 'private mod-ok');
+
+    pMod.send({ type: 'send', m: { p: 'plain leaks' } });
+    await pMod.waitFor(
+      (f) => f.type === 'error' && f.error === 'encrypted room',
+      'plaintext rejected in private room',
+    );
+    await new Promise((r) => setTimeout(r, 200));
+    assert.ok(
+      !pWatch.frames.some((f) => f.type === 'message' && f.message.text === 'plain leaks'),
+      'plaintext must never be relayed in an encrypted room',
+    );
+
+    pMod.send({
+      type: 'send',
+      m: { k: 'aes-gcm', iv: randomBytes(12).toString('base64url'), ct: randomBytes(24).toString('base64url') },
+    });
+    const encMsg = await pWatch.waitFor(
+      (f) => f.type === 'message' && f.message.kind === 'enc',
+      'ciphertext broadcast',
+    );
+    assert.equal(encMsg.message.mod, true);
+    pMod.send({ type: 'mod-delete', id: encMsg.message.id });
+    await pWatch.waitFor((f) => f.type === 'deleted' && f.id === encMsg.message.id, 'enc deleted');
+    const pPage = await (await fetch(`${srv.base}/r/${pSlug}`)).text();
+    assert.ok(pPage.includes('message removed by moderator'));
   } finally {
     for (const s of sessions) s.close();
     await srv.stop();
@@ -520,14 +563,16 @@ test('moderator auth verifies server-side; forged roles/badges are rejected', as
 // ---------------------------------------------------------------------------
 // Moderation: delete/lock/mute/kick/ban/notice/clear/close
 // ---------------------------------------------------------------------------
-test('moderator privileges work; bans stick to the session, not the IP', async () => {
-  const srv = await startServer();
+test('moderator privileges work in the lobby; bans stick to the session, not the IP', async () => {
+  const adminToken = randomBytes(32).toString('base64url');
+  const adminHash = createHash('sha256').update(adminToken, 'utf8').digest('hex');
+  const srv = await startServer({ UMBRA_ADMIN_TOKEN_HASH: adminHash });
   const sessions = [];
   const urlFor = (slug, sid) =>
     `ws://127.0.0.1:${srv.mainPort}/ws?room=${slug}${sid ? `&sid=${encodeURIComponent(sid)}` : ''}`;
   try {
-    const slug = randomSlug();
-    const { modToken } = await createRoomMod(srv.base, slug);
+    const slug = 'lobby';
+    const modToken = adminToken;
 
     const mod = await wsSession(urlFor(slug));
     const victim = await wsSession(urlFor(slug));
@@ -613,12 +658,26 @@ test('moderator privileges work; bans stick to the session, not the IP', async (
     sessions.push(lateJoiner);
     assert.equal(lateJoiner.welcome.messages.length, 0);
 
-    // Close: room disappears, sockets drop.
+    // The lobby itself cannot be closed, even by the instance admin.
     mod.send({ type: 'mod-close' });
-    await bystander.waitFor((f) => f.type === 'room-closed', 'room-closed');
-    await bystander.expectClosed();
-    const gone = await fetch(`${srv.base}/r/${slug}`);
-    assert.equal(gone.status, 404);
+    await mod.waitFor(
+      (f) => f.type === 'error' && f.error === 'the lobby cannot be closed',
+      'lobby close refused',
+    );
+    assert.equal((await fetch(`${srv.base}/r/${slug}`)).status, 200);
+
+    // Private rooms still close normally.
+    const pSlug = randomSlug();
+    const { modToken: pToken } = await createRoomMod(srv.base, pSlug);
+    const pMod = await wsSession(urlFor(pSlug));
+    const pWatch = await wsSession(urlFor(pSlug));
+    sessions.push(pMod, pWatch);
+    pMod.send({ type: 'auth-mod', token: pToken });
+    await pMod.waitFor((f) => f.type === 'mod-ok', 'private mod-ok');
+    pMod.send({ type: 'mod-close' });
+    await pWatch.waitFor((f) => f.type === 'room-closed', 'room-closed');
+    await pWatch.expectClosed();
+    assert.equal((await fetch(`${srv.base}/r/${pSlug}`)).status, 404);
   } finally {
     for (const s of sessions) s.close();
     await srv.stop();
@@ -629,10 +688,12 @@ test('moderator privileges work; bans stick to the session, not the IP', async (
 // Moderation: reserved handle + no-JS badged posts
 // ---------------------------------------------------------------------------
 test('reserved moderator handle is blocked; no-JS mod posts are badged', async () => {
-  const srv = await startServer();
+  const adminToken = randomBytes(32).toString('base64url');
+  const adminHash = createHash('sha256').update(adminToken, 'utf8').digest('hex');
+  const srv = await startServer({ UMBRA_ADMIN_TOKEN_HASH: adminHash });
   try {
-    const slug = randomSlug();
-    const { modToken } = await createRoomMod(srv.base, slug);
+    const slug = 'lobby';
+    const modToken = adminToken;
     const badgeCount = (html) => html.split('badge-mod').length - 1;
 
     for (const handle of ['moderator', 'the-moderator']) {
@@ -693,9 +754,8 @@ test('UMBRA_ADMIN_TOKEN_HASH grants moderator rights in every room', async () =>
   const srv = await startServer({ UMBRA_ADMIN_TOKEN_HASH: adminHash });
   const sessions = [];
   try {
-    const slug = randomSlug();
-    const { modToken } = await createRoomMod(srv.base, slug);
-    assert.ok(modToken && modToken !== adminToken);
+    const slug = 'lobby';
+    assert.ok(adminToken);
 
     const poster = await wsSession(`ws://127.0.0.1:${srv.mainPort}/ws?room=${slug}`);
     sessions.push(poster);
@@ -715,6 +775,15 @@ test('UMBRA_ADMIN_TOKEN_HASH grants moderator rights in every room', async () =>
     const page = await (await fetch(`${srv.base}/r/${slug}`)).text();
     assert.ok(page.includes('message removed by moderator'));
     assert.ok(!page.includes(adminToken));
+
+    // The same admin token also moderates a private room.
+    const pSlug = randomSlug();
+    const { modToken: roomToken } = await createRoomMod(srv.base, pSlug);
+    assert.ok(roomToken && roomToken !== adminToken);
+    const pAdmin = await wsSession(`ws://127.0.0.1:${srv.mainPort}/ws?room=${pSlug}`);
+    sessions.push(pAdmin);
+    pAdmin.send({ type: 'auth-mod', token: adminToken });
+    await pAdmin.waitFor((f) => f.type === 'mod-ok', 'admin mod-ok in private room');
   } finally {
     for (const s of sessions) s.close();
     await srv.stop();
@@ -725,7 +794,9 @@ test('UMBRA_ADMIN_TOKEN_HASH grants moderator rights in every room', async () =>
 // Reload persistence: one room, same handle, moderator rights survive
 // ---------------------------------------------------------------------------
 test('reloads keep exactly one room, the same handle, and moderator rights', async () => {
-  const srv = await startServer();
+  const adminToken = randomBytes(32).toString('base64url');
+  const adminHash = createHash('sha256').update(adminToken, 'utf8').digest('hex');
+  const srv = await startServer({ UMBRA_ADMIN_TOKEN_HASH: adminHash });
   const sessions = [];
   try {
     const slug = randomSlug();
@@ -775,41 +846,43 @@ test('reloads keep exactly one room, the same handle, and moderator rights', asy
     s2.send({ type: 'auth-mod', token: modToken });
     await s2.waitFor((f) => f.type === 'mod-ok', 'mod-ok after reconnect');
 
-    // No-JS moderator persistence: posting once with the token mints a
-    // room-scoped session cookie; later posts (after refreshes) stay
-    // badged with only the cookie — the token is in no URL and no cookie.
-    const first = await postPlain(srv.base, slug, {
+    // No-JS moderator persistence (in the lobby, via the instance admin
+    // token): posting once with the token mints a room-scoped session
+    // cookie; later posts (after refreshes) stay badged with only the
+    // cookie — the token is in no URL and no cookie.
+    const lobbySlug = 'lobby';
+    const first = await postPlain(srv.base, lobbySlug, {
       handle: 'amber-fern',
       color: '2',
       text: 'cookie mod one',
-      modtoken: modToken,
+      modtoken: adminToken,
     });
     assert.equal(first.status, 303);
     const setCookie = first.headers.get('set-cookie') || '';
     assert.match(setCookie, /^umbra_mod=[A-Za-z0-9_-]{43}/);
     assert.match(setCookie, /HttpOnly/);
-    assert.match(setCookie, new RegExp(`Path=/r/${slug}`));
-    assert.ok(!setCookie.includes(modToken), 'cookie must not contain the moderator token');
+    assert.match(setCookie, new RegExp(`Path=/r/${lobbySlug}`));
+    assert.ok(!setCookie.includes(adminToken), 'cookie must not contain the moderator token');
     const cookiePair = setCookie.split(';')[0];
-    let page = await (await fetch(`${srv.base}/r/${slug}`)).text();
+    let page = await (await fetch(`${srv.base}/r/${lobbySlug}`)).text();
     const badges1 = page.split('badge-mod').length - 1;
 
     const cookiePost = (text, cookie, handle = 'amber-fern') =>
-      fetch(`${srv.base}/r/${slug}/post`, {
+      fetch(`${srv.base}/r/${lobbySlug}/post`, {
         method: 'POST',
         headers: { 'content-type': 'application/x-www-form-urlencoded', cookie },
         body: new URLSearchParams({ handle, color: '2', text }),
         redirect: 'manual',
       });
     assert.equal((await cookiePost('cookie mod two', cookiePair)).status, 303);
-    page = await (await fetch(`${srv.base}/r/${slug}`)).text();
+    page = await (await fetch(`${srv.base}/r/${lobbySlug}`)).text();
     assert.ok(page.includes('cookie mod two'));
     const badges2 = page.split('badge-mod').length - 1;
     assert.ok(badges2 > badges1, 'cookie-authenticated post must be badged');
 
     const bogusCookie = `${cookiePair.split('=')[0]}=${'A'.repeat(43)}`;
     assert.equal((await cookiePost('bogus cookie text', bogusCookie, 'quiet-moth')).status, 303);
-    page = await (await fetch(`${srv.base}/r/${slug}`)).text();
+    page = await (await fetch(`${srv.base}/r/${lobbySlug}`)).text();
     assert.ok(page.includes('bogus cookie text'));
     assert.equal(
       page.split('badge-mod').length - 1,
@@ -823,6 +896,131 @@ test('reloads keep exactly one room, the same handle, and moderator rights', asy
     assert.ok(!appJs.includes('form.submit()'), 'client must never auto-submit creation');
     assert.ok(appJs.includes('sessionStorage'), 'session persistence expected');
     assert.ok(appJs.includes('umbra:session:'));
+  } finally {
+    for (const s of sessions) s.close();
+    await srv.stop();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Lobby: default landing, PUBLIC label, nicknames, kind enforcement
+// ---------------------------------------------------------------------------
+test('lobby is the default public plaintext room with nickname identity', async () => {
+  const srv = await startServer();
+  const sessions = [];
+  const lobbyWs = (qs = '') => `ws://127.0.0.1:${srv.mainPort}/ws?room=lobby${qs}`;
+  try {
+    // Opening the onion address lands in the lobby.
+    const home = await fetch(`${srv.base}/`, { redirect: 'manual' });
+    assert.equal(home.status, 303);
+    assert.equal(home.headers.get('location'), '/r/lobby');
+
+    // Header carries the PUBLIC label; no per-message UNENCRYPTED tags.
+    let page = await (await fetch(`${srv.base}/r/lobby`)).text();
+    assert.match(page, /id="public-pill"[^>]*>PUBLIC . not end-to-end encrypted</);
+    assert.ok(!page.includes('id="unencrypted-pill"'));
+    assert.ok(!page.includes('id="copy-invite"'), 'lobby has no invite link');
+    assert.ok(page.includes('id="nick-gate"'), 'nickname gate markup present');
+    assert.ok(page.includes('id="nick-input"'), 'composer nickname field present');
+
+    // Nickname presented at connect is honored when free + valid.
+    const alice = await wsSession(lobbyWs('&nick=alice_1'));
+    sessions.push(alice);
+    assert.equal(alice.welcome.kind, 'lobby');
+    assert.equal(alice.welcome.nickStatus, 'ok');
+    assert.equal(alice.welcome.handle, 'alice_1');
+
+    // Same nickname from a second client: rejected as taken, random assigned.
+    const rival = await wsSession(lobbyWs('&nick=alice_1'));
+    sessions.push(rival);
+    assert.equal(rival.welcome.nickStatus, 'taken');
+    assert.notEqual(rival.welcome.handle, 'alice_1');
+
+    // set-nick: valid change works; reserved and malformed are rejected.
+    rival.send({ type: 'set-nick', nick: 'bob-2' });
+    const nickOk = await rival.waitFor((f) => f.type === 'nick-ok', 'nick-ok');
+    assert.equal(nickOk.handle, 'bob-2');
+    rival.send({ type: 'set-nick', nick: 'moderator' });
+    await rival.waitFor((f) => f.type === 'nick-error' && f.error === 'reserved', 'reserved nick');
+    rival.send({ type: 'set-nick', nick: 'x' });
+    await rival.waitFor(
+      (f) => f.type === 'nick-error' && f.error === 'invalid',
+      'invalid nick',
+    );
+    rival.send({ type: 'set-nick', nick: 'has space' });
+    await waitFor(
+      () => rival.frames.filter((f) => f.type === 'nick-error').length >= 2,
+      6000,
+      'second nick-error',
+    );
+    // Empty nick = server-assigned random nickname.
+    rival.send({ type: 'set-nick', nick: '' });
+    const randomOk = await rival.waitFor(
+      (f) => f.type === 'nick-ok' && f.handle !== 'bob-2',
+      'random nick assigned',
+    );
+    assert.match(randomOk.handle, /^[A-Za-z0-9_-]{2,20}$/);
+
+    // Messages carry the chosen nickname; ciphertext is refused in the lobby.
+    alice.send({ type: 'send', m: { p: 'hello lobby' } });
+    const seen = await rival.waitFor(
+      (f) => f.type === 'message' && f.message.text === 'hello lobby',
+      'lobby message',
+    );
+    assert.equal(seen.message.handle, 'alice_1');
+    alice.send({
+      type: 'send',
+      m: { k: 'aes-gcm', iv: randomBytes(12).toString('base64url'), ct: randomBytes(24).toString('base64url') },
+    });
+    await alice.waitFor(
+      (f) => f.type === 'error' && f.error === 'lobby is plaintext only',
+      'ciphertext refused in lobby',
+    );
+
+    // No-JS nickname posts: taken nick (owned by a live WS client) rejected,
+    // free nick accepted and labeled only via the header PUBLIC pill.
+    const takenPost = await postPlain(srv.base, 'lobby', {
+      handle: 'alice_1',
+      color: '1',
+      text: 'impostor post',
+    });
+    assert.equal(takenPost.status, 400);
+    const okPost = await postPlain(srv.base, 'lobby', {
+      handle: 'carol-3',
+      color: '1',
+      text: 'carol says hi',
+    });
+    assert.equal(okPost.status, 303);
+    page = await (await fetch(`${srv.base}/r/lobby`)).text();
+    assert.ok(page.includes('carol says hi'));
+    assert.ok(page.includes('carol-3'));
+    assert.equal(page.split('plain-tag').length - 1, 0, 'no per-message tags in the lobby');
+    assert.ok(!page.includes('impostor post'));
+
+    // Nickname survives reconnect when presented again.
+    alice.close();
+    await alice.expectClosed();
+    await waitFor(async () => {
+      const h = await (await fetch(`http://127.0.0.1:${srv.healthPort}/health`)).json();
+      return h.connections === 1;
+    }, 6000, 'alice socket gone');
+    const alice2 = await wsSession(lobbyWs('&nick=alice_1'));
+    sessions.push(alice2);
+    assert.equal(alice2.welcome.nickStatus, 'ok');
+    assert.equal(alice2.welcome.handle, 'alice_1');
+
+    // Private rooms still refuse plaintext outright (POST fallback).
+    const pSlug = randomSlug();
+    await createRoomMod(srv.base, pSlug);
+    const plainPost = await postPlain(srv.base, pSlug, {
+      handle: 'quiet-moth',
+      color: '1',
+      text: 'must not land',
+    });
+    assert.equal(plainPost.status, 403);
+    const pPage = await (await fetch(`${srv.base}/r/${pSlug}`)).text();
+    assert.ok(!pPage.includes('must not land'));
+    assert.match(pPage, /id="unencrypted-pill"/, 'private rooms keep the UNENCRYPTED pill');
   } finally {
     for (const s of sessions) s.close();
     await srv.stop();

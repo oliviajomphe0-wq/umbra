@@ -24,6 +24,13 @@ export function randomHandle() {
   return `${ADJECTIVES[randomInt(ADJECTIVES.length)]}-${NOUNS[randomInt(NOUNS.length)]}`;
 }
 
+// Lobby nicknames: 2-20 chars, letters/numbers/dash/underscore.
+export const NICK_RE = /^[A-Za-z0-9_-]{2,20}$/;
+
+export function isValidNick(nick) {
+  return typeof nick === 'string' && NICK_RE.test(nick) && !isReservedHandle(nick);
+}
+
 // "moderator" (and close look-alikes) is reserved: no user may choose it or
 // be assigned it, so the server-stamped MODERATOR badge stays meaningful.
 export function isReservedHandle(handle) {

@@ -56,7 +56,7 @@ function sidebar({ onion, rooms, active }) {
     : '<p class="rooms-empty">no rooms yet.</p>';
 
   return `<aside class="sidebar" id="sidebar">
-  <a class="brand" href="/" aria-label="umbra home">
+  <a class="brand" href="/welcome" aria-label="umbra home">
     ${markSvg()}
     <span class="brand-name">umbra</span>
   </a>
@@ -68,7 +68,7 @@ function sidebar({ onion, rooms, active }) {
 
   <form class="new-room" method="post" action="/rooms" data-new-room>
     <button class="new-room-btn" type="submit">
-      <span class="plus">+</span> new room
+      <span class="plus">+</span> new private room
     </button>
   </form>
 
@@ -97,6 +97,7 @@ export function layout({
   body,
   bodyClass = '',
   dataRoom = '',
+  dataKind = '',
   head = '',
 }) {
   return `<!doctype html>
@@ -111,7 +112,7 @@ export function layout({
 <link rel="stylesheet" href="/styles.css">
 ${head}
 </head>
-<body class="${esc(bodyClass)}" data-room="${esc(dataRoom)}">
+<body class="${esc(bodyClass)}" data-room="${esc(dataRoom)}" data-kind="${esc(dataKind)}">
 <button class="menu-btn" id="menu-btn" type="button" aria-label="Toggle sidebar" aria-controls="sidebar" aria-expanded="false">
   <span></span><span></span>
 </button>
@@ -134,10 +135,10 @@ export function landingPage({ onion, rooms }) {
     <h1 class="hero-title">rooms that<br><span class="accent">forget.</span></h1>
     <p class="lede">anonymous chatrooms that live only in memory. no accounts, no history, no logs. everything is gone in 24 hours \u2014 or the moment the service restarts.</p>
     <div class="hero-actions">
+      <a class="btn btn-primary btn-lg" href="/r/lobby">Enter the lobby</a>
       <form method="post" action="/rooms" data-new-room>
-        <button class="btn btn-primary btn-lg" type="submit">Create a room</button>
+        <button class="btn btn-ghost btn-lg" type="submit">Create private room</button>
       </form>
-      <a class="btn btn-ghost btn-lg" href="/#how">How it works</a>
     </div>
     ${roomNote}
     <noscript>
@@ -178,7 +179,7 @@ export function landingPage({ onion, rooms }) {
   });
 }
 
-function messageHtml(m) {
+function messageHtml(m, isLobby = false) {
   if (m.kind === 'removed') {
     return `<article class="msg is-removed" data-id="${esc(m.id)}">
   <span class="avatar dot-${Number(m.color) || 0}" aria-hidden="true"></span>
@@ -197,8 +198,9 @@ function messageHtml(m) {
     ? '<p class="msg-text locked-text">encrypted message \u2014 open the invite link with its key</p>'
     : `<p class="msg-text">${esc(m.text)}</p>`;
   // Plaintext (no-JS fallback) messages are visible to the server; say so on
-  // every single one, not just in a banner you can scroll past.
-  const plainTag = locked ? '' : ' <span class="plain-tag" title="This message was not encrypted">UNENCRYPTED</span>';
+  // every single one, not just in a banner you can scroll past. In the lobby
+  // the whole room is public plaintext, labeled once in the header instead.
+  const plainTag = locked || isLobby ? '' : ' <span class="plain-tag" title="This message was not encrypted">UNENCRYPTED</span>';
   // Badge is added here, server-side, only from the server-stamped flag.
   const modBadge = m.mod === true ? ` ${modBadgeHtml()}` : '';
   return `<article class="msg" data-id="${esc(m.id)}">
@@ -213,7 +215,8 @@ function messageHtml(m) {
 </article>`;
 }
 
-export function roomPage({ onion, rooms, room, handle, color, present, members = [], notice = '', locked = false }) {
+export function roomPage({ onion, rooms, room, handle, color, present, members = [], notice = '', locked = false, kind = 'private' }) {
+  const isLobby = kind === 'lobby';
   const recent = room.messages.slice(-80);
   // Persistent UNENCRYPTED marker in the header.
   // - Server-rendered visible by default: with JS off it stays, which is the
@@ -221,7 +224,11 @@ export function roomPage({ onion, rooms, room, handle, color, present, members =
   // - Hidden immediately when the room already holds ciphertext, and the
   //   client hides it as soon as it derives a key / sees encrypted history.
   const hasEncrypted = room.messages.some((m) => m.kind === 'enc');
-  const plainPill = `<span class="pill pill-warn" id="unencrypted-pill" title="Messages here are visible to the server"${hasEncrypted ? ' hidden' : ''}>UNENCRYPTED</span>`;
+  // Lobby: one clear PUBLIC label in the header (no per-message tags).
+  // Private: the UNENCRYPTED warning pill for plaintext/no-JS contexts.
+  const plainPill = isLobby
+    ? '<span class="pill pill-warn" id="public-pill" title="Everyone on this onion service can read these messages">PUBLIC \u00b7 not end-to-end encrypted</span>'
+    : `<span class="pill pill-warn" id="unencrypted-pill" title="Messages here are visible to the server"${hasEncrypted ? ' hidden' : ''}>UNENCRYPTED</span>`;
   const lockedPill = locked
     ? '<span class="pill pill-locked" id="locked-pill" title="Only the moderator can post">LOCKED</span>'
     : '';
@@ -232,7 +239,7 @@ export function roomPage({ onion, rooms, room, handle, color, present, members =
     ? `<div class="notice" id="notice">${esc(notice)}</div>`
     : '<div class="notice" id="notice" hidden></div>';
   const messageList = recent.length
-    ? recent.map(messageHtml).join('\n')
+    ? recent.map((m) => messageHtml(m, isLobby)).join('\n')
     : '<div class="empty-room" id="empty-room"><span class="empty-mark"></span><p>this room is quiet.<br><span>say the first thing.</span></p></div>';
 
   const body = `<main class="room">
@@ -248,7 +255,7 @@ export function roomPage({ onion, rooms, room, handle, color, present, members =
     </div>
     <div class="room-actions">
       <span class="conn" id="conn"><span class="conn-dot"></span><span id="conn-text">connecting</span></span>
-      <button class="btn btn-ghost btn-sm" id="copy-invite" type="button">Copy invite</button>
+      ${isLobby ? '' : '<button class="btn btn-ghost btn-sm" id="copy-invite" type="button">Copy invite</button>'}
     </div>
   </header>
 
@@ -260,6 +267,19 @@ export function roomPage({ onion, rooms, room, handle, color, present, members =
     <span class="members-label">Present</span>
     <span class="members-list" id="members">${membersHtml}</span>
   </div>
+
+  ${isLobby ? `<div class="nick-gate" id="nick-gate" hidden>
+    <div class="nick-gate-copy">
+      <strong>Choose a nickname for the lobby</strong>
+      <span>2\u201320 characters \u00b7 letters, numbers, dash, underscore \u00b7 no account, no password</span>
+    </div>
+    <div class="nick-gate-row">
+      <input class="input nick-gate-input mono" id="nick-gate-input" type="text" maxlength="20" autocomplete="off" spellcheck="false" placeholder="your nickname">
+      <button class="btn btn-ghost btn-sm" id="nick-gate-random" type="button">Random</button>
+      <button class="btn btn-primary btn-sm" id="nick-gate-join" type="button">Join</button>
+    </div>
+    <p class="nick-error" id="nick-error" hidden></p>
+  </div>` : ''}
 
   <div class="mod-tools" id="mod-tools" hidden>
     <span class="mod-tools-title">Moderator</span>
@@ -274,7 +294,9 @@ export function roomPage({ onion, rooms, room, handle, color, present, members =
   </div>
 
   <noscript>
-    <div class="noscript-warn">JavaScript is off. The plain form below still works, but messages posted this way are <strong>unencrypted</strong>, encrypted history stays locked, and this page reloads every 15 seconds (clearing an unsent draft). Moderators: paste your moderator token into the optional field when posting once — after that this browser stays moderator for this room across refreshes (a room-scoped session cookie; the token itself is never put in any URL).</div>
+    ${isLobby
+      ? '<div class="noscript-warn">JavaScript is off. This is the public lobby: posts are plaintext (the header says so). Pick your nickname in the composer below \u2014 it is checked when you post \u2014 and this page reloads every 15 seconds (clearing an unsent draft). Moderators: paste the instance admin token into the optional field when posting once to keep moderator rights across refreshes.</div>'
+      : '<div class="noscript-warn">JavaScript is off. Private rooms only accept encrypted messages, which need JavaScript \u2014 this form cannot post here. The public lobby (/r/lobby) is plaintext and works without JavaScript. Encrypted history stays locked here.</div>'}
   </noscript>
 
   <div class="messages" id="messages" aria-live="polite">
@@ -284,7 +306,7 @@ export function roomPage({ onion, rooms, room, handle, color, present, members =
   </div>
 
   <div class="composer-wrap">
-    <div class="unlock" id="unlock" hidden>
+    ${isLobby ? '' : `<div class="unlock" id="unlock" hidden>
       <div class="unlock-copy">
         <strong>This room is encrypted.</strong>
         <span>Paste the full invite link or the key that came after <code>#k=</code>.</span>
@@ -293,10 +315,12 @@ export function roomPage({ onion, rooms, room, handle, color, present, members =
         <input class="input mono" id="unlock-input" type="text" autocomplete="off" spellcheck="false" placeholder="https://\u2026.onion/r/${esc(room.slug)}#k=\u2026">
         <button class="btn btn-primary btn-sm" id="unlock-btn" type="button">Unlock</button>
       </div>
-    </div>
+    </div>`}
 
     <form class="composer" id="composer" method="post" action="/r/${esc(room.slug)}/post">
-      <input type="hidden" name="handle" value="${esc(handle)}">
+      ${isLobby
+        ? `<input class="nick-input mono" id="nick-input" name="handle" value="${esc(handle)}" maxlength="20" autocomplete="off" spellcheck="false" aria-label="Nickname">`
+        : `<input type="hidden" name="handle" value="${esc(handle)}">`}
       <input type="hidden" name="color" value="${Number(color) || 0}">
       <input type="hidden" name="modtoken" id="modtoken-hidden" value="">
       <noscript>
@@ -304,14 +328,16 @@ export function roomPage({ onion, rooms, room, handle, color, present, members =
       </noscript>
       <textarea id="input" name="text" rows="1" maxlength="2000" placeholder="say something\u2026" autocomplete="off" spellcheck="false" required></textarea>
       <div class="composer-bar">
-        <span class="you" id="you"><span class="avatar dot-${Number(color) || 0}" aria-hidden="true"></span><span id="you-handle">${esc(handle)}</span></span>
+        ${isLobby
+          ? `<span class="you" id="you"><span class="avatar dot-${Number(color) || 0}" aria-hidden="true"></span></span><button class="btn btn-ghost btn-sm" id="nick-random" type="button">Random</button>`
+          : `<span class="you" id="you"><span class="avatar dot-${Number(color) || 0}" aria-hidden="true"></span><span id="you-handle">${esc(handle)}</span></span>`}
         <span class="composer-right">
           <span class="charcount" id="charcount">0 / 2000</span>
           <button class="btn btn-primary btn-sm" id="send" type="submit">Send</button>
         </span>
       </div>
     </form>
-    <p class="composer-note" id="composer-note">messages expire in 24 hours \u00b7 keep the invite link if you want the key</p>
+    <p class="composer-note" id="composer-note">${isLobby ? 'public lobby \u00b7 not end-to-end encrypted \u00b7 messages expire in 24 hours' : 'messages expire in 24 hours \u00b7 keep the invite link if you want the key'}</p>
   </div>
 </main>`;
 
@@ -323,6 +349,7 @@ export function roomPage({ onion, rooms, room, handle, color, present, members =
     body,
     bodyClass: 'page-room',
     dataRoom: room.slug,
+    dataKind: kind,
     // The refresh lives inside <noscript> in <head>: browsers with JS on
     // never schedule it (removing a <meta refresh> element via JS does not
     // reliably cancel it in Firefox/Tor Browser), so JS mode is pure
@@ -375,7 +402,7 @@ export function notFoundPage({ onion, rooms }) {
     <p class="lede">The room never existed, or it expired, or the service restarted and wiped it. That is the whole idea.</p>
     <div class="hero-actions">
       <form method="post" action="/rooms" data-new-room>
-        <button class="btn btn-primary btn-lg" type="submit">Create a room</button>
+        <button class="btn btn-primary btn-lg" type="submit">Create private room</button>
       </form>
       <a class="btn btn-ghost btn-lg" href="/">Back home</a>
     </div>

@@ -263,6 +263,11 @@
   const modTools = $('mod-tools');
   const modBadgeSlot = $('mod-badge-slot');
   const modLockBtn = $('mod-lock');
+  const isLobby = document.body.dataset.kind === 'lobby';
+  const nickGate = $('nick-gate');
+  const nickGateInput = $('nick-gate-input');
+  const nickErrorEl = $('nick-error');
+  const nickInput = $('nick-input');
 
   const state = {
     key: null,
@@ -440,6 +445,37 @@
     updateComposerState();
   }
 
+  // --- lobby nickname gate --------------------------------------------------
+  function nickErrorText(error) {
+    return (
+      {
+        taken: 'that nickname is already in use in the lobby',
+        reserved: 'that nickname is reserved',
+        invalid: '2\u201320 characters: letters, numbers, dash, underscore',
+      }[error] || 'nickname rejected'
+    );
+  }
+
+  function showNickGate(error) {
+    if (!nickGate) return;
+    nickGate.hidden = false;
+    if (nickErrorEl) {
+      nickErrorEl.hidden = !error;
+      nickErrorEl.textContent = error ? nickErrorText(error) : '';
+    }
+    if (nickGateInput && !nickGateInput.value) nickGateInput.value = state.handle || '';
+  }
+
+  function hideNickGate() {
+    if (nickGate) nickGate.hidden = true;
+  }
+
+  function sendSetNick(nick) {
+    if (!sendOnSocket({ type: 'set-nick', nick })) {
+      toast('reconnecting \u2014 nickname not saved yet');
+    }
+  }
+
   // --- crypto --------------------------------------------------------------
   function keyFromHash() {
     const match = /[#&](?:k|key)=([A-Za-z0-9_-]+)/.exec(location.hash);
@@ -531,7 +567,7 @@
     if (message.mod === true && message.kind !== 'removed') {
       metaParts.push(createModBadge());
     }
-    if (message.kind !== 'enc' && message.kind !== 'removed') {
+    if (message.kind !== 'enc' && message.kind !== 'removed' && !isLobby) {
       // Mirror the server-rendered tag: plaintext is visible to the relay.
       const tag = document.createElement('span');
       tag.className = 'plain-tag';
@@ -627,6 +663,7 @@
     state.handle = handle;
     state.savedColor = Number.isInteger(Number(color)) ? Number(color) : 0;
     saveStoredSession();
+    if (nickInput) nickInput.value = handle;
     if (youEl) youEl.textContent = handle;
     if ($('you')) {
       const dot = $('you').querySelector('.avatar');
@@ -797,10 +834,15 @@
     // Presenting our assigned handle keeps the same identity across
     // reloads/reconnects; the server honors it only if still free.
     // Neither param carries a secret — the mod token travels only in the
-    // WS auth message body.
-    const handleQs = state.handle
-      ? `&h=${encodeURIComponent(state.handle)}&c=${Number(state.savedColor) || 0}`
-      : '';
+    // WS auth message body. In the lobby we present our stored nickname
+    // the same way (?nick=) and the server reports nickStatus back.
+    const handleQs = isLobby
+      ? state.handle
+        ? `&nick=${encodeURIComponent(state.handle)}&c=${Number(state.savedColor) || 0}`
+        : ''
+      : state.handle
+        ? `&h=${encodeURIComponent(state.handle)}&c=${Number(state.savedColor) || 0}`
+        : '';
     const socket = new WebSocket(
       `${proto}//${location.host}/ws?room=${encodeURIComponent(slug)}${sidQs}${handleQs}`,
     );
@@ -826,6 +868,14 @@
 
       if (payload.type === 'welcome') {
         if (payload.handle) setHandle(payload.handle, payload.color);
+        if (isLobby && payload.nickStatus) {
+          if (payload.nickStatus === 'ok') {
+            hideNickGate();
+          } else {
+            // 'random' = no nickname presented yet; others = rejected.
+            showNickGate(payload.nickStatus === 'random' ? null : payload.nickStatus);
+          }
+        }
         if (payload.sid) {
           state.sid = payload.sid;
           saveStoredSession();
@@ -865,6 +915,20 @@
           state.members = payload.members;
           renderMembers();
         }
+        return;
+      }
+
+      if (payload.type === 'nick-ok') {
+        hideNickGate();
+        setHandle(payload.handle, payload.color);
+        return;
+      }
+
+      if (payload.type === 'nick-error') {
+        const error = payload.error || 'invalid';
+        if (isLobby) showNickGate(error);
+        else toast(nickErrorText(error));
+        if (nickInput) nickInput.value = state.handle;
         return;
       }
 
@@ -1092,6 +1156,23 @@
     if (!sendOnSocket(payload)) toast('reconnecting \u2014 moderator action not sent');
   }
 
+  // Lobby nickname gate + composer nickname controls.
+  $('nick-gate-join')?.addEventListener('click', () => {
+    sendSetNick(nickGateInput ? nickGateInput.value.trim() : '');
+  });
+  $('nick-gate-random')?.addEventListener('click', () => sendSetNick(''));
+  nickGateInput?.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      sendSetNick(nickGateInput.value.trim());
+    }
+  });
+  $('nick-random')?.addEventListener('click', () => sendSetNick(''));
+  nickInput?.addEventListener('change', () => {
+    const value = nickInput.value.trim();
+    if (value && value !== state.handle) sendSetNick(value);
+  });
+
   modLockBtn?.addEventListener('click', () => {
     sendMod({ type: 'mod-lock', locked: !state.locked });
   });
@@ -1172,7 +1253,8 @@
     }
     fillModField();
     saveStoredSession();
-    const secret = state.roomKey;
+    // The lobby is plaintext-only: never derive/send ciphertext there.
+    const secret = isLobby ? null : state.roomKey;
     if (secret) {
       try {
         state.key = await deriveKey(secret);

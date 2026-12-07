@@ -10,6 +10,9 @@ services:
       PORT: "3000"
       HEALTH_PORT: "3001"
       ONION_HOSTNAME_FILE: /shared/hostname
+      # Optional instance admin (sha256 hex of an operator token; empty = off,
+      # only the per-room moderator token works). See README "instance admin".
+      UMBRA_ADMIN_TOKEN_HASH: ${UMBRA_ADMIN_TOKEN_HASH:-}
     volumes:
       - onion-address:/shared:ro
     networks:

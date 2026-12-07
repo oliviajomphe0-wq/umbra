@@ -9,7 +9,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { landingPage, roomPage, notFoundPage, errorPage, modLinkPage } from './render.js';
-import { uniqueHandle, randomColor, COLORS, isReservedHandle } from './words.js';
+import { uniqueHandle, randomColor, COLORS, isReservedHandle, NICK_RE, isValidNick } from './words.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -49,6 +49,9 @@ const PRESENCE_WINDOW_MS = 120 * 1000;       // no-JS posters count as present
 const SLUG_RE = /^[a-z0-9]{12}$/;
 const HANDLE_RE = /^[a-z]{2,16}(?:-[a-z]{2,16}){1,2}$/;
 const SLUG_ALPHABET = 'abcdefghjkmnpqrstuvwxyz23456789';
+// The permanent public lobby: plaintext, no invite, no key. Its slug is
+// special-cased (never generated randomly, cannot be created or closed).
+const LOBBY_SLUG = 'lobby';
 const MOD_TOKEN_RE = /^[A-Za-z0-9_-]{43}$/; // 32 bytes, base64url, unpadded
 const SID_RE = /^[A-Za-z0-9_-]{8,64}$/;     // per-connection session id
 const MAX_NOTICE_CHARS = 500;
@@ -64,9 +67,10 @@ const rooms = new Map();
 const startedAt = Date.now();
 let totalWsConnections = 0;
 
-function createRoom(slug, modHash = null) {
+function createRoom(slug, modHash = null, kind = 'private') {
   const room = {
     slug,
+    kind, // 'private' (encrypted, invite-based) | 'lobby' (public plaintext)
     createdAt: Date.now(),
     lastActivity: Date.now(),
     messages: [],
@@ -92,6 +96,29 @@ function createRoom(slug, modHash = null) {
   return room;
 }
 
+// The lobby always exists (its messages still expire on the normal TTL;
+// the room itself is never evicted, capped, or closable).
+function ensureLobby() {
+  if (!rooms.has(LOBBY_SLUG)) createRoom(LOBBY_SLUG, null, 'lobby');
+  return rooms.get(LOBBY_SLUG);
+}
+ensureLobby();
+
+function privateRoomCount() {
+  let n = 0;
+  for (const room of rooms.values()) {
+    if (room.kind !== 'lobby') n += 1;
+  }
+  return n;
+}
+
+// A free random nickname for the lobby, avoiding live clients and posters.
+function lobbyRandomNick(room) {
+  freshPosters(room);
+  const taken = new Set([...room.handles, ...room.posters.keys()]);
+  return uniqueHandle(taken);
+}
+
 function randomSlug() {
   let out = '';
   while (out.length < 12) {
@@ -102,7 +129,7 @@ function randomSlug() {
 }
 
 function validSlug(slug) {
-  return typeof slug === 'string' && SLUG_RE.test(slug);
+  return typeof slug === 'string' && (SLUG_RE.test(slug) || slug === LOBBY_SLUG);
 }
 
 // --- moderator tokens --------------------------------------------------------
@@ -230,9 +257,13 @@ function modMembers(room) {
 
 function roomSummaries() {
   return [...rooms.values()]
-    .sort((a, b) => b.lastActivity - a.lastActivity)
+    .sort((a, b) => {
+      if (a.kind === 'lobby') return -1;
+      if (b.kind === 'lobby') return 1;
+      return b.lastActivity - a.lastActivity;
+    })
     .slice(0, 24)
-    .map((r) => ({ slug: r.slug, count: r.messages.length }));
+    .map((r) => ({ slug: r.slug, count: r.messages.length, kind: r.kind }));
 }
 
 // ---------------------------------------------------------------------------
@@ -318,7 +349,13 @@ function sanitizePlain(input) {
 }
 
 // --- pages ------------------------------------------------------------------
+// Opening the onion address lands you in the public lobby by default. The
+// landing page lives at /welcome (sidebar brand links there).
 app.get('/', async (_req, reply) => {
+  return reply.code(303).header('location', `/r/${LOBBY_SLUG}`).send();
+});
+
+app.get('/welcome', async (_req, reply) => {
   reply.type('text/html; charset=utf-8');
   return landingPage({ onion, rooms: roomSummaries() });
 });
@@ -332,13 +369,26 @@ app.get('/r/:slug', async (req, reply) => {
   }
 
   // No cookies: the JS-off fallback carries its handle in the refresh URL so
-  // identity survives reloads without any storage on the client.
+  // identity survives reloads without any storage on the client. In the
+  // lobby the handle is a chosen nickname (same validation as WS set-nick);
+  // in private rooms it is the server-assigned adjective-noun handle.
   const queryHandle = typeof req.query?.h === 'string' ? req.query.h : '';
   const queryColor = Number(req.query?.c);
-  const handle =
-    HANDLE_RE.test(queryHandle) && !isReservedHandle(queryHandle)
-      ? queryHandle
-      : uniqueHandle(room.handles);
+  let handle;
+  if (room.kind === 'lobby') {
+    freshPosters(room);
+    handle =
+      isValidNick(queryHandle) &&
+      !room.handles.has(queryHandle) &&
+      !room.posters.has(queryHandle)
+        ? queryHandle
+        : lobbyRandomNick(room);
+  } else {
+    handle =
+      HANDLE_RE.test(queryHandle) && !isReservedHandle(queryHandle)
+        ? queryHandle
+        : uniqueHandle(room.handles);
+  }
   const color =
     Number.isInteger(queryColor) && queryColor >= 0 && queryColor < COLORS
       ? queryColor
@@ -355,6 +405,7 @@ app.get('/r/:slug', async (req, reply) => {
     members: publicMembers(room),
     notice: room.notice,
     locked: room.locked === true,
+    kind: room.kind,
   });
 });
 
@@ -380,7 +431,7 @@ app.post('/rooms', async (req, reply) => {
   const requested = typeof req.body?.slug === 'string' ? req.body.slug.toLowerCase() : '';
   const slug = validSlug(requested) ? requested : randomSlug();
 
-  if (!rooms.has(slug) && rooms.size >= MAX_ROOMS) {
+  if (!rooms.has(slug) && privateRoomCount() >= MAX_ROOMS) {
     return reply.code(503).type('text/html; charset=utf-8').send(errorPage({ onion, rooms: roomSummaries(), status: 503 }));
   }
 
@@ -403,7 +454,7 @@ app.post('/api/rooms', async (req, reply) => {
   const requested = typeof req.body?.slug === 'string' ? req.body.slug.toLowerCase() : '';
   if (!validSlug(requested)) return reply.code(400).send({ error: 'slug' });
   if (rooms.has(requested)) return reply.code(409).send({ error: 'taken' });
-  if (rooms.size >= MAX_ROOMS) return reply.code(503).send({ error: 'capacity' });
+  if (privateRoomCount() >= MAX_ROOMS) return reply.code(503).send({ error: 'capacity' });
 
   const modToken = newModToken();
   createRoom(requested, hashToken(modToken));
@@ -434,7 +485,14 @@ app.post('/r/:slug/post', async (req, reply) => {
   // posting unbadged.
   const modToken = formField(req.body?.modtoken);
 
-  if (!HANDLE_RE.test(handle) || isReservedHandle(handle)) return reply.code(400).send();
+  // Private rooms are encrypted-only: plaintext posts are rejected here,
+  // always. The lobby is the public plaintext space; the no-JS fallback
+  // can therefore never leak an unencrypted message into an invite room.
+  if (room.kind !== 'lobby') return reply.code(403).send();
+
+  freshPosters(room);
+  if (!isValidNick(handle)) return reply.code(400).send();
+  if (room.handles.has(handle)) return reply.code(400).send(); // a live WS client owns it
   if (!text) return reply.code(400).send();
 
   let isMod = false;
@@ -685,6 +743,10 @@ function handleModAction(client, payload) {
     }
 
     case 'mod-close': {
+      if (room.kind === 'lobby') {
+        send(ws, { type: 'error', error: 'the lobby cannot be closed' });
+        return;
+      }
       destroyRoom(room);
       return;
     }
@@ -753,6 +815,45 @@ function handleModAction(client, payload) {
   }
 }
 
+// Lobby nickname changes, validated server-side. Empty nick = random.
+function handleSetNick(client, nickInput) {
+  const { room, ws } = client;
+  if (room.kind !== 'lobby') {
+    send(ws, { type: 'nick-error', error: 'private rooms assign handles' });
+    return;
+  }
+  const nick = typeof nickInput === 'string' ? nickInput.trim() : '';
+  freshPosters(room);
+
+  let next;
+  if (!nick) {
+    next = lobbyRandomNick(room);
+  } else if (isReservedHandle(nick)) {
+    send(ws, { type: 'nick-error', error: 'reserved' });
+    return;
+  } else if (!NICK_RE.test(nick)) {
+    send(ws, { type: 'nick-error', error: 'invalid' });
+    return;
+  } else {
+    const taken =
+      [...room.clients].some((c) => c !== client && c.handle === nick) ||
+      room.posters.has(nick);
+    if (taken) {
+      send(ws, { type: 'nick-error', error: 'taken' });
+      return;
+    }
+    next = nick;
+  }
+
+  if (next !== client.handle) {
+    room.handles.delete(client.handle);
+    client.handle = next;
+    room.handles.add(next);
+  }
+  send(ws, { type: 'nick-ok', handle: client.handle, color: client.color });
+  broadcastPresence(room);
+}
+
 function attach(ws, room, presentedSid = '', wantHandle = '', wantColor = NaN) {
   // A banned session presenting its old session id never gets in.
   if (presentedSid && SID_RE.test(presentedSid) && room.bannedSids.has(presentedSid)) {
@@ -776,13 +877,41 @@ function attach(ws, room, presentedSid = '', wantHandle = '', wantColor = NaN) {
     }
   }
 
-  // Handle persistence across reloads/reconnects: the client presents its
-  // previously assigned handle (?h=&c=, kept in sessionStorage). We honor
-  // it only if it is well-formed, not reserved, and not held by a live
-  // client right now — otherwise we assign a fresh one as before.
+  // Identity selection.
+  // Lobby: the client presents a chosen nickname (?nick=); we honor it only
+  // if valid, unreserved and free (live clients + fresh posters), else we
+  // assign a random one and report nickStatus so the client can prompt.
+  // Private rooms: honor a previously assigned handle (?h=&c=) if free.
   let handle;
   let color;
-  if (
+  let nickStatus = null;
+  if (room.kind === 'lobby') {
+    freshPosters(room);
+    const nickTaken = (nick) => room.handles.has(nick) || room.posters.has(nick);
+    if (wantHandle) {
+      // wantHandle carries ?nick= for lobby connections (see upgrade).
+      if (isReservedHandle(wantHandle)) {
+        nickStatus = 'reserved';
+        handle = lobbyRandomNick(room);
+      } else if (!NICK_RE.test(wantHandle)) {
+        nickStatus = 'invalid';
+        handle = lobbyRandomNick(room);
+      } else if (nickTaken(wantHandle)) {
+        nickStatus = 'taken';
+        handle = lobbyRandomNick(room);
+      } else {
+        nickStatus = 'ok';
+        handle = wantHandle;
+      }
+    } else {
+      nickStatus = 'random';
+      handle = lobbyRandomNick(room);
+    }
+    color =
+      Number.isInteger(wantColor) && wantColor >= 0 && wantColor < COLORS
+        ? wantColor
+        : randomInt(COLORS);
+  } else if (
     HANDLE_RE.test(wantHandle) &&
     !isReservedHandle(wantHandle) &&
     !room.handles.has(wantHandle)
@@ -821,6 +950,8 @@ function attach(ws, room, presentedSid = '', wantHandle = '', wantColor = NaN) {
     sid,
     mod: false,
     room: room.slug,
+    kind: room.kind,
+    nickStatus,
     presence: presenceOf(room),
     members: publicMembers(room),
     locked: room.locked === true,
@@ -860,6 +991,10 @@ function attach(ws, room, presentedSid = '', wantHandle = '', wantColor = NaN) {
       handleModAction(client, payload);
       return;
     }
+    if (payload.type === 'set-nick') {
+      handleSetNick(client, payload.nick);
+      return;
+    }
     if (payload.type !== 'send') return;
 
     const muted =
@@ -872,6 +1007,21 @@ function attach(ws, room, presentedSid = '', wantHandle = '', wantColor = NaN) {
     if (room.locked && !client.isMod) {
       send(ws, { type: 'error', error: 'room locked' });
       return;
+    }
+
+    // Kind enforcement at the relay: private rooms are ciphertext-only,
+    // the lobby is plaintext-only. Rejected before the rate-limit bucket
+    // so downgrade attempts cost the sender nothing but also gain nothing.
+    const probe = acceptEnvelope(payload.m);
+    if (probe) {
+      if (room.kind === 'lobby' && probe.kind === 'enc') {
+        send(ws, { type: 'error', error: 'lobby is plaintext only' });
+        return;
+      }
+      if (room.kind !== 'lobby' && probe.kind === 'plain') {
+        send(ws, { type: 'error', error: 'encrypted room' });
+        return;
+      }
     }
 
     if (!refill(client)) {
@@ -955,7 +1105,9 @@ app.server.on('upgrade', (req, socket, head) => {
   }
 
   const sid = url.searchParams.get('sid') || '';
-  const wantHandle = url.searchParams.get('h') || '';
+  // Lobby connections present ?nick=; private-room reconnects present the
+  // previously assigned handle as ?h=. attach() interprets per room kind.
+  const wantHandle = url.searchParams.get('nick') || url.searchParams.get('h') || '';
   const wantColor = Number(url.searchParams.get('c'));
 
   wss.handleUpgrade(req, socket, head, (ws) => {
@@ -983,7 +1135,8 @@ setInterval(() => {
     if (hadPosters) broadcastPresence(room);
     // Evict rooms with no clients and no activity for ROOM_IDLE_MS (24h by
     // default). A room people are sitting in is not idle, even if quiet.
-    if (room.clients.size === 0 && room.lastActivity < idleCutoff) {
+    // The lobby is permanent: its messages expire above, the room never does.
+    if (room.kind !== 'lobby' && room.clients.size === 0 && room.lastActivity < idleCutoff) {
       rooms.delete(room.slug);
     }
   }
@@ -1013,7 +1166,8 @@ setInterval(() => {
 function healthPayload() {
   return {
     ok: true,
-    rooms: rooms.size,
+    rooms: privateRoomCount(),
+    lobby: rooms.has(LOBBY_SLUG),
     messages: [...rooms.values()].reduce((n, r) => n + r.messages.length, 0),
     connections: totalWsConnections,
     uptime: Math.floor((Date.now() - startedAt) / 1000),
