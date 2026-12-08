@@ -25,14 +25,9 @@ export HEALTH_PORT=3001
 export HEALTH_HOST=127.0.0.1
 export ONION_HOSTNAME_FILE="$HOSTNAME_FILE"
 
-# Optional instance admin: if ~/.umbra/admin-token-hash exists (one line: the
-# sha256 hex of your admin token), it is exported so the admin token moderates
-# every room including the lobby. Absent file = no instance admin.
-ADMIN_HASH_FILE="$UMBRA_HOME/admin-token-hash"
-if [ -f "$ADMIN_HASH_FILE" ]; then
-  UMBRA_ADMIN_TOKEN_HASH="$(tr -d '\r\n' < "$ADMIN_HASH_FILE")"
-  export UMBRA_ADMIN_TOKEN_HASH
-fi
+# Moderator password hash (scrypt). Set it with scripts/set-mod-password.sh;
+# a missing file means MOD login is disabled ("mod not configured").
+export UMBRA_MOD_PASSWORD_FILE="${UMBRA_MOD_PASSWORD_FILE:-$UMBRA_HOME/mod-password-hash}"
 
 if [ ! -f "$TORRC" ]; then
   echo "error: $TORRC not found." >&2

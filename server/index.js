@@ -1,13 +1,16 @@
 import Fastify from 'fastify';
 import fastifyStatic from '@fastify/static';
 import formbody from '@fastify/formbody';
-import { createHash, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
+import { randomBytes, randomInt, scrypt, timingSafeEqual } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 
-import { landingPage, roomPage, notFoundPage, errorPage, modLinkPage } from './render.js';
+import { landingPage, roomPage, notFoundPage, errorPage, modPage } from './render.js';
 import { uniqueHandle, COLORS, isReservedHandle, NICK_RE, isValidNick } from './words.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -59,14 +62,21 @@ const SLUG_ALPHABET = 'abcdefghjkmnpqrstuvwxyz23456789';
 // The permanent public lobby: plaintext, no invite, no key. Its slug is
 // special-cased (never generated randomly, cannot be created or closed).
 const LOBBY_SLUG = 'lobby';
-const MOD_TOKEN_RE = /^[A-Za-z0-9_-]{43}$/; // 32 bytes, base64url, unpadded
 const SID_RE = /^[A-Za-z0-9_-]{8,64}$/;     // session token
 const CID_RE = /^[A-Za-z0-9_-]{8,64}$/;     // client-generated message id
 const MAX_NOTICE_CHARS = 500;
 const COOKIE_NAME = 'umbra_sid';
-// Optional instance admin: sha256 hex (or base64url) of an operator-chosen
-// token. Grants moderator rights in every room. Off when unset.
-const ADMIN_TOKEN_HASH = (process.env.UMBRA_ADMIN_TOKEN_HASH || '').trim();
+// Moderator password login: the password itself is never stored. Only a
+// scrypt hash (per-hash salt) in this file is. Missing/invalid file = MOD
+// login disabled ("mod not configured").
+const MOD_PASSWORD_FILE =
+  process.env.UMBRA_MOD_PASSWORD_FILE || path.join(os.homedir(), '.umbra', 'mod-password-hash');
+const MOD_TTL_MS = envInt('UMBRA_MOD_TTL_MS', 12 * 60 * 60 * 1000);
+const MOD_DELAY_MS = envInt('UMBRA_MOD_DELAY_MS', 1000); // constant delay on every login attempt
+const MOD_MAX_FAILS = envInt('UMBRA_MOD_MAX_FAILS', 5);
+const MOD_FAIL_WINDOW_MS = envInt('UMBRA_MOD_FAIL_WINDOW_MS', 10 * 60 * 1000);
+const MOD_LOCK_BASE_MS = envInt('UMBRA_MOD_LOCK_BASE_MS', 60 * 1000);
+const MOD_LOCK_MAX_MS = envInt('UMBRA_MOD_LOCK_MAX_MS', 60 * 60 * 1000);
 // Test-only fake clock (loopback health port, off unless enabled).
 const TEST_CLOCK = process.env.UMBRA_TEST_CLOCK === '1';
 
@@ -85,7 +95,7 @@ function now() {
 const rooms = new Map();
 const startedAt = now();
 
-function createRoom(slug, modHash = null, kind = 'private') {
+function createRoom(slug, kind = 'private') {
   const room = {
     slug,
     kind, // 'private' (encrypted, invite-based) | 'lobby' (public plaintext)
@@ -100,19 +110,14 @@ function createRoom(slug, modHash = null, kind = 'private') {
     clearCount: 0,       // increments when a moderator clears history
     handles: new Set(),
     posters: new Map(), // handle -> { ts, color, mod } (no-JS posters)
-    // Moderation state. Only the sha256 hash of the room's moderator token
-    // is ever stored.
-    modHash,
+    // Moderator state lives on sessions (session.isMod + expiry), granted only
+    // after a successful password login. There is no per-room token.
     locked: false,
     notice: '',
     bannedSids: new Set(),
     bannedHandles: new Set(),
     mutedHandles: new Set(),
     kickedHandles: new Set(),
-    // No-JS moderator sessions: random ids minted after a token POST, kept
-    // only in memory; the browser carries one in a room-scoped HttpOnly
-    // cookie so refreshes keep moderator rights without any token in a URL.
-    modSessions: new Set(),
   };
   rooms.set(slug, room);
   return room;
@@ -121,7 +126,7 @@ function createRoom(slug, modHash = null, kind = 'private') {
 // The lobby always exists (its messages still expire on the normal TTL;
 // the room itself is never evicted, capped, or closable).
 function ensureLobby() {
-  if (!rooms.has(LOBBY_SLUG)) createRoom(LOBBY_SLUG, null, 'lobby');
+  if (!rooms.has(LOBBY_SLUG)) createRoom(LOBBY_SLUG, 'lobby');
   return rooms.get(LOBBY_SLUG);
 }
 ensureLobby();
@@ -153,39 +158,169 @@ function validSlug(slug) {
   return typeof slug === 'string' && (SLUG_RE.test(slug) || slug === LOBBY_SLUG);
 }
 
-// --- moderator tokens --------------------------------------------------------
-// The plaintext token is shown to the creator exactly once (moderator link
-// fragment / creation response). At rest we keep only its sha256 hash.
-function newModToken() {
-  return randomBytes(32).toString('base64url');
-}
+// --- moderator password (scrypt file, hot-reloaded) --------------------------
+// File format (one line, written by scripts/set-mod-password.sh):
+//   scrypt$N$r$p$<salt base64>$<hash base64>
+// The plaintext password is never stored, logged, or echoed.
+const scryptAsync = promisify(scrypt);
+const modGrants = new Map(); // session token -> moderator expiry (now()-clock)
+let modRecord = null;
+let modRecordRaw = null; // null = not loaded yet
+let modFailures = []; // timestamps (now()-clock) of recent failures
+let modLockUntil = 0;
+let modLockLevel = 0;
 
-function hashToken(token) {
-  return createHash('sha256').update(String(token), 'utf8').digest('hex');
-}
-
-function safeEqual(a, b) {
-  const left = Buffer.from(String(a), 'utf8');
-  const right = Buffer.from(String(b), 'utf8');
-  if (left.length !== right.length) return false;
-  return timingSafeEqual(left, right);
-}
-
-function tokenMatchesHash(storedHash, token) {
-  if (!storedHash || typeof token !== 'string' || !MOD_TOKEN_RE.test(token)) return false;
-  const hex = hashToken(token);
-  if (/^[0-9a-f]{64}$/i.test(storedHash)) {
-    return safeEqual(hex, storedHash.toLowerCase());
+function parseModRecord(raw) {
+  if (typeof raw !== 'string') return null;
+  const line = raw
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .find((s) => s && !s.startsWith('#'));
+  if (!line) return null;
+  const parts = line.split('$');
+  if (parts.length !== 6 || parts[0] !== 'scrypt') return null;
+  const N = Number(parts[1]);
+  const r = Number(parts[2]);
+  const p = Number(parts[3]);
+  if (!Number.isInteger(N) || !Number.isInteger(r) || !Number.isInteger(p)) return null;
+  if (N < 1024 || N > 1048576 || (N & (N - 1)) !== 0 || r < 1 || r > 8 || p < 1 || p > 4) {
+    return null;
   }
-  const b64u = createHash('sha256').update(token, 'utf8').digest('base64url');
-  return safeEqual(b64u, storedHash);
+  let salt;
+  let hash;
+  try {
+    salt = Buffer.from(parts[4], 'base64');
+    hash = Buffer.from(parts[5], 'base64');
+  } catch {
+    return null;
+  }
+  if (salt.length < 8 || salt.length > 64 || hash.length < 16 || hash.length > 64) return null;
+  return { salt, hash, N, r, p };
 }
 
-function verifyModToken(room, token) {
-  if (typeof token !== 'string' || !MOD_TOKEN_RE.test(token)) return false;
-  if (room.modHash && tokenMatchesHash(room.modHash, token)) return true;
-  if (ADMIN_TOKEN_HASH && tokenMatchesHash(ADMIN_TOKEN_HASH, token)) return true;
+function revokeAllModSessions() {
+  modGrants.clear();
+  for (const room of rooms.values()) {
+    let changed = false;
+    for (const session of room.sessions.values()) {
+      if (session.isMod) {
+        session.isMod = false;
+        session.modExpiresAt = null;
+        changed = true;
+      }
+    }
+    if (changed) bumpState(room);
+  }
+}
+
+// Re-read the hash file. A changed hash (password rotation, or removal)
+// revokes every live moderator session immediately.
+function refreshModConfig() {
+  let raw = '';
+  try {
+    raw = readFileSync(MOD_PASSWORD_FILE, 'utf8');
+  } catch {
+    raw = '';
+  }
+  if (modRecordRaw === null) {
+    modRecordRaw = raw;
+    modRecord = parseModRecord(raw);
+    return modRecord;
+  }
+  if (raw !== modRecordRaw) {
+    modRecordRaw = raw;
+    modRecord = parseModRecord(raw);
+    modFailures = [];
+    modLockUntil = 0;
+    modLockLevel = 0;
+    revokeAllModSessions();
+  }
+  return modRecord;
+}
+
+function modConfiguredNow() {
+  return refreshModConfig() !== null;
+}
+
+async function verifyModPassword(password) {
+  const record = refreshModConfig();
+  if (!record || typeof password !== 'string') return false;
+  try {
+    const derived = await scryptAsync(password, record.salt, record.hash.length, {
+      N: record.N,
+      r: record.r,
+      p: record.p,
+      maxmem: 128 * 1024 * 1024,
+    });
+    return derived.length === record.hash.length && timingSafeEqual(derived, record.hash);
+  } catch {
+    return false;
+  }
+}
+
+// Global brute-force state: every visitor looks like the same IP over Tor,
+// so the limit is instance-wide.
+function recordModFailure() {
+  const t = now();
+  modFailures = modFailures.filter((ts) => t - ts < MOD_FAIL_WINDOW_MS);
+  modFailures.push(t);
+  if (modFailures.length >= MOD_MAX_FAILS) {
+    const duration = Math.min(MOD_LOCK_MAX_MS, MOD_LOCK_BASE_MS * 2 ** modLockLevel);
+    modLockUntil = t + duration;
+    modLockLevel = Math.min(modLockLevel + 1, 16);
+    modFailures = [];
+  }
+}
+
+function modLockedOut() {
+  return now() < modLockUntil;
+}
+
+const sleepReal = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Constant ~MOD_DELAY_MS total response time on every login attempt, so
+// success/failure/lockout are indistinguishable by timing.
+async function waitModDelay(startedReal) {
+  const wait = MOD_DELAY_MS - (Date.now() - startedReal);
+  if (wait > 0) await sleepReal(wait);
+}
+
+// A session token's moderator grant is instance-wide and expires after
+// MOD_TTL_MS. Syncing is how "rights in every room" works without tying
+// anything to a connection.
+function syncModGrant(session) {
+  if (!session) return false;
+  const expires = modGrants.get(session.sid);
+  if (expires && expires <= now()) {
+    modGrants.delete(session.sid);
+    session.isMod = false;
+    session.modExpiresAt = null;
+    return false;
+  }
+  if (expires) {
+    session.isMod = true;
+    session.modExpiresAt = expires;
+    return true;
+  }
+  session.isMod = false;
+  session.modExpiresAt = null;
   return false;
+}
+
+function effectiveMod(session) {
+  return !!session && syncModGrant(session);
+}
+
+function clearModForSid(sid) {
+  modGrants.delete(sid);
+  for (const room of rooms.values()) {
+    const session = room.sessions.get(sid);
+    if (session && session.isMod) {
+      session.isMod = false;
+      session.modExpiresAt = null;
+      bumpState(room);
+    }
+  }
 }
 
 function formField(value) {
@@ -239,7 +374,7 @@ function presentMembers(room, { includeSid = false } = {}) {
     members.push({
       handle: session.handle,
       color: session.color,
-      mod: session.isMod === true,
+      mod: effectiveMod(session),
       state: s,
       muted: session.muted === true,
       kind: 'session',
@@ -383,21 +518,26 @@ function originAllowed(req) {
 // tied to a TCP connection, so dropped requests cannot change identity.
 // ---------------------------------------------------------------------------
 function cookieHeader(room, token) {
-  return `${COOKIE_NAME}=${token}; HttpOnly; Path=/r/${room.slug}; Max-Age=${COOKIE_MAX_AGE}; SameSite=Strict`;
+  // Path=/ so the same session token (and its moderator grant) works in
+  // every room and on the global /mod/login endpoint.
+  void room;
+  return `${COOKIE_NAME}=${token}; HttpOnly; Path=/; Max-Age=${COOKIE_MAX_AGE}; SameSite=Strict`;
 }
 
-function requestToken(req) {
+function requestToken(req, fallbackToken = '') {
   const fromCookie = parseCookies(req.headers.cookie)[COOKIE_NAME];
   if (fromCookie && SID_RE.test(fromCookie)) return fromCookie;
   const fromQuery = typeof req.query?.sid === 'string' ? req.query.sid : '';
   if (fromQuery && SID_RE.test(fromQuery)) return fromQuery;
+  if (fallbackToken && SID_RE.test(fallbackToken)) return fallbackToken;
   return null;
 }
 
 // Resolve (or create) the caller's session. Returns { banned } for a banned
 // token, otherwise { session, token, minted }.
-function ensureSession(req, reply, room, { touch = true } = {}) {
-  let token = requestToken(req);
+function ensureSession(req, reply, room, { touch = true, bodyToken = '' } = {}) {
+  refreshModConfig();
+  let token = requestToken(req, bodyToken);
   let minted = false;
   if (!token) {
     token = randomBytes(24).toString('base64url');
@@ -412,6 +552,7 @@ function ensureSession(req, reply, room, { touch = true } = {}) {
       handle: null,
       color: null,
       isMod: false,
+      modExpiresAt: null,
       muted: false,
       lastSeen: now(),
       tokens: RATE_BURST,
@@ -419,6 +560,7 @@ function ensureSession(req, reply, room, { touch = true } = {}) {
     };
     room.sessions.set(token, session);
   }
+  syncModGrant(session);
   if (touch) session.lastSeen = now();
   if (minted) reply.header('set-cookie', cookieHeader(room, token));
   return { session, token, minted };
@@ -511,6 +653,7 @@ function buildPoll(room, sinceRaw, session, sinceVersion) {
   const payload = {
     ok: true,
     sid: session.sid,
+    modConfigured: modRecord !== null,
     v: room.stateVersion,
     cursor: room.seq,
     messages: messages.slice(-200),
@@ -520,7 +663,7 @@ function buildPoll(room, sinceRaw, session, sinceVersion) {
     you: {
       handle: session.handle,
       color: session.color,
-      mod: session.isMod === true,
+      mod: effectiveMod(session),
       muted: session.muted === true,
     },
     locked: room.locked === true,
@@ -530,7 +673,7 @@ function buildPoll(room, sinceRaw, session, sinceVersion) {
       !Number.isFinite(version) ||
       version !== room.stateVersion,
   };
-  if (session.isMod) payload.modMembers = modMembers(room);
+  if (effectiveMod(session)) payload.modMembers = modMembers(room);
   return payload;
 }
 
@@ -593,7 +736,8 @@ app.get('/r/:slug', async (req, reply) => {
     locked: room.locked === true,
     kind: room.kind,
     refreshSeconds: NOJS_REFRESH_S,
-    isMod: session.isMod === true,
+    isMod: effectiveMod(session),
+    modConfigured: modRecord !== null,
   });
 });
 
@@ -637,12 +781,8 @@ app.post('/rooms', async (req, reply) => {
     return reply.code(303).header('location', `/r/${slug}`).send();
   }
 
-  // New room: mint the moderator token and show it exactly once. Only its
-  // hash is stored; the plaintext travels only in this response body.
-  const modToken = newModToken();
-  createRoom(slug, hashToken(modToken));
-  reply.type('text/html; charset=utf-8');
-  return reply.code(201).send(modLinkPage({ onion, rooms: roomSummaries(), slug, modToken }));
+  createRoom(slug, 'private');
+  return reply.code(303).header('location', `/r/${slug}`).send();
 });
 
 app.post('/api/rooms', async (req, reply) => {
@@ -656,11 +796,8 @@ app.post('/api/rooms', async (req, reply) => {
   if (rooms.has(requested)) return reply.code(409).send({ error: 'taken' });
   if (privateRoomCount() >= MAX_ROOMS) return reply.code(503).send({ error: 'capacity' });
 
-  const modToken = newModToken();
-  createRoom(requested, hashToken(modToken));
-  // modToken is returned exactly once, to the creator, so the client can put
-  // it in the URL fragment (#mod=…). It is never stored or broadcast.
-  return reply.code(201).send({ slug: requested, modToken });
+  createRoom(requested, 'private');
+  return reply.code(201).send({ slug: requested });
 });
 
 // ---------------------------------------------------------------------------
@@ -795,7 +932,7 @@ async function handleSend(req, reply) {
   }
 
   if (session.muted) return reply.code(403).send({ ok: false, error: 'muted' });
-  if (room.locked && !session.isMod) {
+  if (room.locked && !effectiveMod(session)) {
     return reply.code(403).send({ ok: false, error: 'room locked' });
   }
   if (!refillSession(session)) {
@@ -826,19 +963,10 @@ async function handleSend(req, reply) {
       .send({ ok: false, error: 'private rooms only accept encrypted messages' });
   }
 
-  // Optional moderator token on the post: verifies, badges the message and
-  // (for no-JS) mints the room-scoped moderator session cookie.
-  let isMod = session.isMod;
-  let mintModSession = false;
-  const modToken = formField(req.body?.modtoken);
-  if (modToken) {
-    if (!verifyModToken(room, modToken)) {
-      return reply.code(403).send({ ok: false, error: 'moderator token rejected' });
-    }
-    session.isMod = true;
-    isMod = true;
-    mintModSession = true;
-  }
+  // Moderator badge comes only from the session's verified flag. Any
+  // password/token/role fields in a send body are ignored: POST to
+  // /mod/login first.
+  const isMod = effectiveMod(session);
 
   room.seq += 1;
   const message = {
@@ -860,12 +988,6 @@ async function handleSend(req, reply) {
   room.handles.add(session.handle);
   if (room.kind === 'lobby' && session.handle) room.posters.delete(session.handle);
   wakeWaiters(room);
-
-  if (mintModSession) {
-    const sessionId = randomBytes(32).toString('base64url');
-    room.modSessions.add(sessionId);
-    reply.header('set-cookie', `umbra_mod=${sessionId}; HttpOnly; Path=/r/${room.slug}; Max-Age=86400; SameSite=Strict`);
-  }
 
   const wantsHtml =
     !/application\/json/.test(String(req.headers['content-type'] || '')) &&
@@ -926,8 +1048,160 @@ app.post('/r/:slug/nick', async (req, reply) => {
 });
 
 // ---------------------------------------------------------------------------
-// Moderator actions: POST, authorized by the moderator token, applied to
-// session tokens. Clients learn the result from their next poll.
+// Moderator password login: POST /mod/login (also /r/:slug/mod/login alias).
+// The password travels only in the request body. On success the caller's
+// session token gets an instance-wide moderator grant (12h); the client
+// never decides its own role.
+// ---------------------------------------------------------------------------
+function loginRoom(req) {
+  const slug =
+    req.params.slug ||
+    formField(req.body?.room) ||
+    formField(req.body?.slug) ||
+    (typeof req.query?.room === 'string' ? req.query.room : '') ||
+    (typeof req.query?.slug === 'string' ? req.query.slug : '');
+  return validSlug(slug) ? rooms.get(slug) : null;
+}
+
+function wantsHtmlRequest(req) {
+  const ct = String(req.headers['content-type'] || '');
+  return !ct.includes('application/json');
+}
+
+async function handleModLogin(req, reply) {
+  const started = Date.now();
+  const wantsHtml = wantsHtmlRequest(req);
+  const room = loginRoom(req);
+  let session = null;
+
+  const fail = async (status, error) => {
+    await waitModDelay(started);
+    if (wantsHtml && room) {
+      reply.code(status).type('text/html; charset=utf-8');
+      return modPage({
+        onion,
+        rooms: roomSummaries(),
+        room,
+        configured: modRecord !== null,
+        isMod: session ? effectiveMod(session) : false,
+        error,
+        members: session && effectiveMod(session) ? modMembers(room) : publicMembers(room),
+      });
+    }
+    return reply.code(status).send({ ok: false, error });
+  };
+
+  if (!room) return fail(404, 'wrong password');
+  if (!originAllowed(req)) return fail(403, 'wrong password');
+
+  const resolved = ensureSession(req, reply, room, {
+    touch: false,
+    bodyToken: formField(req.body?.sid),
+  });
+  if (resolved.banned) return fail(401, 'wrong password');
+  session = resolved.session;
+  refreshModConfig();
+
+  if (modLockedOut()) return fail(429, 'too many attempts, try later');
+  if (!modRecord) return fail(403, 'mod not configured');
+
+  if (!session.handle) {
+    assignHandle(room, session, formField(req.body?.handle), req.body?.color);
+  }
+
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+  const ok = await verifyModPassword(password);
+  if (!ok) {
+    recordModFailure();
+    return fail(401, 'wrong password');
+  }
+
+  modFailures = [];
+  modLockLevel = 0;
+  modLockUntil = 0;
+  const expires = now() + MOD_TTL_MS;
+  modGrants.set(session.sid, expires);
+  session.isMod = true;
+  session.modExpiresAt = expires;
+  session.lastSeen = now();
+  reply.header('set-cookie', cookieHeader(room, session.sid));
+  bumpState(room);
+
+  await waitModDelay(started);
+  if (wantsHtml) {
+    return reply.code(303).header('location', `/r/${room.slug}`).send();
+  }
+  return reply.send({ ok: true, mod: true, configured: true });
+}
+
+async function handleModLogout(req, reply) {
+  const room = loginRoom(req);
+  if (!room) return reply.code(404).send({ ok: false, error: 'no room' });
+
+  const resolved = ensureSession(req, reply, room, {
+    touch: false,
+    bodyToken: formField(req.body?.sid),
+  });
+  const sid = resolved.session?.sid || resolved.token || requestToken(req, formField(req.body?.sid));
+  if (sid) clearModForSid(sid);
+  if (resolved.session) {
+    resolved.session.isMod = false;
+    resolved.session.modExpiresAt = null;
+  }
+
+  if (wantsHtmlRequest(req)) {
+    return reply.code(303).header('location', `/r/${room.slug}`).send();
+  }
+  return reply.send({ ok: true, mod: false });
+}
+
+app.post('/mod/login', handleModLogin);
+app.post('/r/:slug/mod/login', handleModLogin);
+app.post('/mod/logout', handleModLogout);
+app.post('/r/:slug/mod/logout', handleModLogout);
+
+app.get('/mod', async (req, reply) => {
+  const slug = typeof req.query?.room === 'string' ? req.query.room : LOBBY_SLUG;
+  const room = validSlug(slug) ? rooms.get(slug) : null;
+  if (!room) {
+    reply.code(404).type('text/html; charset=utf-8');
+    return notFoundPage({ onion, rooms: roomSummaries() });
+  }
+  const resolved = ensureSession(req, reply, room);
+  if (resolved.banned) {
+    reply.code(403).type('text/html; charset=utf-8');
+    return errorPage({
+      onion,
+      rooms: roomSummaries(),
+      status: 403,
+      message: 'You are banned from this room.',
+    });
+  }
+  const { session } = resolved;
+  if (!session.handle) {
+    assignHandle(room, session, typeof req.query?.h === 'string' ? req.query.h : '', req.query?.c);
+  }
+  const isMod = effectiveMod(session);
+  reply.type('text/html; charset=utf-8');
+  return modPage({
+    onion,
+    rooms: roomSummaries(),
+    room,
+    configured: modRecord !== null,
+    isMod,
+    error: '',
+    members: isMod ? modMembers(room) : publicMembers(room),
+  });
+});
+
+app.get('/r/:slug/mod', async (req, reply) => {
+  return reply.code(303).header('location', `/mod?room=${encodeURIComponent(req.params.slug)}`).send();
+});
+
+// ---------------------------------------------------------------------------
+// Moderator actions: POST, authorized by the session's verified moderator
+// flag (set only by password login above), applied to session tokens.
+// Clients learn the result from their next poll.
 // ---------------------------------------------------------------------------
 function resolveTarget(room, body) {
   const sid = formField(body?.sid);
@@ -949,16 +1223,20 @@ app.post('/r/:slug/mod', async (req, reply) => {
   const room = validSlug(req.params.slug) ? rooms.get(req.params.slug) : null;
   if (!room) return reply.code(404).send({ ok: false, error: 'no room' });
 
-  // Authorization is the moderator token alone (room token or instance admin
-  // token) — never a client-supplied role field.
-  const token = formField(req.body?.token) || formField(req.headers['x-umbra-mod']);
-  if (!verifyModToken(room, token)) {
+  const wantsHtml = wantsHtmlRequest(req);
+
+  // Authorization is the session's moderator flag alone: set only by a
+  // successful POST /mod/login, expired after 12h, revoked on Leave mod or
+  // on a password change. Client-supplied role/token fields are ignored.
+  const resolved = ensureSession(req, reply, room);
+  if (resolved.banned) return reply.code(403).send({ ok: false, error: 'banned' });
+  const session = resolved.session;
+  if (!effectiveMod(session)) {
+    if (wantsHtml) {
+      return reply.code(303).header('location', `/mod?room=${room.slug}`).send();
+    }
     return reply.code(403).send({ ok: false, error: 'forbidden' });
   }
-
-  // Mark the caller's own session as moderator (badge/toolbar in next poll).
-  const resolved = ensureSession(req, reply, room, { touch: false });
-  if (resolved.session) resolved.session.isMod = true;
 
   const action = formField(req.body?.action);
   const target = resolveTarget(room, req.body);
@@ -1022,15 +1300,27 @@ app.post('/r/:slug/mod', async (req, reply) => {
       break;
     case 'close':
       if (room.kind === 'lobby') {
+        if (wantsHtml) {
+          return reply.code(303).header('location', `/mod?room=${room.slug}`).send();
+        }
         return reply.send({ ok: false, error: 'the lobby cannot be closed' });
       }
       destroyRoom(room);
+      if (wantsHtml) {
+        return reply.code(303).header('location', '/welcome').send();
+      }
       return reply.send({ ok: true });
     default:
+      if (wantsHtml) {
+        return reply.code(303).header('location', `/mod?room=${room.slug}`).send();
+      }
       return reply.code(400).send({ ok: false, error: 'unknown action' });
   }
 
   bumpState(room);
+  if (wantsHtml) {
+    return reply.code(303).header('location', `/mod?room=${room.slug}`).send();
+  }
   return reply.send({ ok: true });
 });
 
@@ -1091,6 +1381,20 @@ setInterval(() => {
     const postersBefore = room.posters.size;
     presentMembers(room); // prunes gone posters
     if (room.posters.size !== postersBefore) presenceChanged = true;
+    // Expired moderator grants lose the badge on the next expiry sweep.
+    let modChanged = false;
+    for (const [sid, expires] of modGrants) {
+      if (expires <= t) {
+        modGrants.delete(sid);
+        const granted = room.sessions.get(sid);
+        if (granted && granted.isMod) {
+          granted.isMod = false;
+          granted.modExpiresAt = null;
+          modChanged = true;
+        }
+      }
+    }
+    if (modChanged) presenceChanged = true;
     if (presenceChanged) bumpState(room);
 
     // Evict rooms with no sessions and no activity for ROOM_IDLE_MS (24h by
@@ -1112,6 +1416,7 @@ function healthPayload() {
     messages: [...rooms.values()].reduce((n, r) => n + r.messages.length, 0),
     sessions: [...rooms.values()].reduce((n, r) => n + r.sessions.size, 0),
     waiters: [...rooms.values()].reduce((n, r) => n + r.waiters.size, 0),
+    modConfigured: refreshModConfig() !== null,
     uptime: Math.floor((now() - startedAt) / 1000),
     onion: Boolean(onion),
   };

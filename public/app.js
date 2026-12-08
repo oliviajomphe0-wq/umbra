@@ -261,16 +261,6 @@
   // -------------------------------------------------------------------------
   // create room (encrypted key stays in the fragment)
   // -------------------------------------------------------------------------
-  // One-time moderator link page (form creation with JS off): copy button.
-  for (const button of document.querySelectorAll('[data-copy-target]')) {
-    button.addEventListener('click', async () => {
-      const target = document.getElementById(button.dataset.copyTarget);
-      const text = target ? target.textContent.trim() : '';
-      if (!text) return;
-      const ok = await copyText(text);
-      toast(ok ? 'moderator link copied \u2014 bookmark it somewhere private' : text);
-    });
-  }
   for (const form of document.querySelectorAll('form[data-new-room]')) {
     form.addEventListener('submit', async (event) => {
       if (event.submitter && event.submitter.disabled) {
@@ -289,7 +279,6 @@
 
       try {
         let slug = null;
-        let modToken = null;
         for (let attempt = 0; attempt < 4 && !slug; attempt += 1) {
           const candidate = randomSlug();
           const res = await fetch('/api/rooms', {
@@ -299,21 +288,13 @@
           });
           if (res.status === 201) {
             slug = candidate;
-            try {
-              const data = await res.json();
-              if (data && typeof data.modToken === 'string') modToken = data.modToken;
-            } catch {
-              /* token-less fallback: room still works, just unmoderated */
-            }
           } else if (res.status !== 409) throw new Error('create failed');
         }
         if (!slug) throw new Error('no slug');
 
         const secret = b64u(randomBytes(32));
-        // Both secrets live only in the fragment. #mod=… makes YOU the
-        // moderator of this room; bookmark this exact page. The plain
-        // invite link (Copy invite) deliberately excludes it.
-        const fragment = modToken ? `#k=${secret}&mod=${modToken}` : `#k=${secret}`;
+        // The room key lives only in the fragment, never sent to the server.
+        const fragment = `#k=${secret}`;
         location.href = `/r/${slug}${fragment}`;
       } catch {
         if (button) {
@@ -377,7 +358,7 @@
     pollAbort: null,
     pollTimer: 0,
     // moderation (all server-verified; defaults are the unprivileged state)
-    modToken: null,
+    modConfigured: document.body.dataset.modConfigured === '1',
     isMod: false,
     sid: null,
     locked: false,
@@ -418,16 +399,6 @@
   }
 
   // --- persistence (tab-scoped) ---------------------------------------------
-  function modTokenFromHash() {
-    const match = /[#&]mod=([A-Za-z0-9_-]+)/.exec(location.hash);
-    return match ? match[1] : null;
-  }
-
-  function fillModField() {
-    const field = $('modtoken-hidden');
-    if (field && state.modToken) field.value = state.modToken;
-  }
-
   function loadStoredSession() {
     if (!sessionStore) return null;
     try {
@@ -446,7 +417,6 @@
       sessionStore.setItem(
         `umbra:session:${slug}`,
         JSON.stringify({
-          mod: state.modToken || undefined,
           key: state.roomKey || undefined,
           handle: state.handle || undefined,
           color: Number.isInteger(state.savedColor) ? state.savedColor : undefined,
@@ -531,7 +501,23 @@
     meta.appendChild(button);
   }
 
+  function updateModButton() {
+    const btn = $('mod-btn');
+    if (!btn) return;
+    if (state.isMod) {
+      btn.textContent = 'Leave mod';
+      btn.disabled = false;
+    } else if (!state.modConfigured) {
+      btn.textContent = 'mod not configured';
+      btn.disabled = true;
+    } else {
+      btn.textContent = 'MOD';
+      btn.disabled = false;
+    }
+  }
+
   function refreshModUi() {
+    updateModButton();
     if (modTools) modTools.hidden = !state.isMod;
     if (modBadgeSlot) modBadgeSlot.hidden = !state.isMod;
     if (modLockBtn) modLockBtn.textContent = state.locked ? 'Unlock room' : 'Lock room';
@@ -869,13 +855,6 @@
   if (unlockBtn && unlockInput) {
     unlockBtn.addEventListener('click', async () => {
       let secret = unlockInput.value.trim();
-      // A pasted moderator link also upgrades this tab to moderator.
-      const pastedMod = /[#&]mod=([A-Za-z0-9_-]+)/.exec(secret);
-      if (pastedMod) {
-        state.modToken = pastedMod[1];
-        fillModField();
-        saveStoredSession();
-      }
       const match = /[#&](?:k|key)=([A-Za-z0-9_-]+)/.exec(secret);
       if (match) secret = match[1];
       if (!secret) {
@@ -906,7 +885,7 @@
       state.roomKey = secret;
       saveStoredSession();
       try {
-        const fragment = state.modToken ? `#k=${secret}&mod=${state.modToken}` : `#k=${secret}`;
+        const fragment = `#k=${secret}`;
         history.replaceState(null, '', fragment);
       } catch {
         /* ignore */
@@ -1011,6 +990,7 @@
       }
     }
 
+    if (typeof data.modConfigured === 'boolean') state.modConfigured = data.modConfigured;
     if (data.you && typeof data.you === 'object') {
       if (data.you.handle) setHandle(data.you.handle, data.you.color);
       state.isMod = data.you.mod === true;
@@ -1107,13 +1087,85 @@
   }
 
   function sendMod(payload) {
-    postJson(`/r/${slug}/mod`, { ...payload, token: state.modToken || '' })
+    postJson(`/r/${slug}/mod`, { ...payload })
       .then(({ data }) => {
         if (!data || !data.ok) toast(data?.error || 'moderator action failed');
         schedulePoll(0);
       })
       .catch(() => toast('moderator action failed'));
   }
+
+  // --- MOD button + password dialog -----------------------------------------
+  const modBtn = $('mod-btn');
+  const modDialog = $('mod-dialog');
+  const modLoginForm = $('mod-login-form');
+  const modPassword = $('mod-password');
+  const modError = $('mod-error');
+
+  function showModError(text) {
+    if (!modError) return;
+    modError.hidden = !text;
+    modError.textContent = text || '';
+  }
+
+  function closeModDialog() {
+    try {
+      modDialog?.close();
+    } catch {
+      /* ignore */
+    }
+    if (modPassword) modPassword.value = '';
+    showModError('');
+  }
+
+  modBtn?.addEventListener('click', async () => {
+    if (state.isMod) {
+      const { data } = await postJson('/mod/logout', { room: slug, sid: state.sid || undefined });
+      if (data && data.ok) {
+        state.isMod = false;
+        refreshModUi();
+      }
+      schedulePoll(0);
+      return;
+    }
+    if (modPassword) modPassword.value = '';
+    showModError('');
+    if (modDialog) {
+      if (typeof modDialog.showModal === 'function' && !modDialog.open) modDialog.showModal();
+      else modDialog.setAttribute('open', '');
+      modPassword?.focus();
+    }
+  });
+
+  $('mod-cancel')?.addEventListener('click', closeModDialog);
+  modDialog?.addEventListener('close', () => {
+    if (modPassword) modPassword.value = '';
+    showModError('');
+  });
+
+  modLoginForm?.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const password = modPassword ? modPassword.value : '';
+    if (modPassword) modPassword.value = '';
+    const { status, data } = await postJson('/mod/login', {
+      password,
+      room: slug,
+      sid: state.sid || undefined,
+      handle: state.handle || undefined,
+    });
+    if (status === 200 && data && data.ok) {
+      state.isMod = true;
+      closeModDialog();
+      refreshModUi();
+      schedulePoll(0);
+      return;
+    }
+    showModError(
+      data && data.error === 'too many attempts, try later'
+        ? 'too many attempts, try later'
+        : 'wrong password',
+    );
+  });
 
   // --- composer ------------------------------------------------------------
   function resizeInput() {
@@ -1222,7 +1274,7 @@
   // --- invite links --------------------------------------------------------
   if (inviteBtn) {
     inviteBtn.addEventListener('click', async () => {
-      // The room key is part of an invite; the moderator token never is.
+      // The room key is part of an invite; nothing else secret travels in it.
       const roomKey = keyFromHash();
       const fragment = roomKey ? `#k=${roomKey}` : '';
       const link = `${location.origin}/r/${slug}${fragment}`;
@@ -1231,11 +1283,7 @@
         toast(link);
         return;
       }
-      if (state.modToken) {
-        toast('invite link copied \u2014 moderator key excluded');
-      } else {
-        toast(roomKey && state.key ? 'invite link copied' : 'link copied \u2014 no key in this link');
-      }
+      toast(roomKey && state.key ? 'invite link copied' : 'link copied \u2014 no key in this link');
     });
   }
 
@@ -1244,7 +1292,6 @@
     // Fragment wins; otherwise restore this tab's earlier session (survives
     // reloads, dies with the tab).
     const stored = loadStoredSession();
-    state.modToken = modTokenFromHash() || (stored && stored.mod) || null;
     state.roomKey = keyFromHash() || (stored && stored.key) || null;
     if (stored && typeof stored.handle === 'string') {
       state.handle = stored.handle;
@@ -1255,7 +1302,6 @@
     // sessionStorage (memory fallback if storage is blocked). The server
     // issues its own HttpOnly cookie; this is only the fallback.
     if (!state.sid) state.sid = b64u(randomBytes(18));
-    fillModField();
     saveStoredSession();
 
     // The lobby is plaintext-only: never derive/send ciphertext there.

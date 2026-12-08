@@ -7,7 +7,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createServer as netServer } from 'node:net';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, scryptSync } from 'node:crypto';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -31,7 +33,7 @@ function freePort() {
   });
 }
 
-async function startServer() {
+async function startServer(extraEnv = {}) {
   const mainPort = await freePort();
   const healthPort = await freePort();
   const child = spawn(process.execPath, ['server/index.js'], {
@@ -42,6 +44,7 @@ async function startServer() {
       PORT: String(mainPort),
       HEALTH_PORT: String(healthPort),
       ONION_ADDRESS: `${'a'.repeat(56)}.onion`,
+      ...extraEnv,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -76,6 +79,15 @@ async function startServer() {
       if (child.exitCode === null) child.kill('SIGKILL');
     },
   };
+}
+
+function writeModPasswordFile(password) {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'umbra-mod-browser-'));
+  const file = path.join(dir, 'mod-password-hash');
+  const salt = randomBytes(16);
+  const hash = scryptSync(password, salt, 32, { N: 16384, r: 8, p: 1 });
+  writeFileSync(file, `scrypt$16384$8$1$${salt.toString('base64')}$${hash.toString('base64')}\n`, { mode: 0o600 });
+  return file;
 }
 
 // Storage throws on access, crypto.subtle is gone: the lobby must not care.
@@ -278,6 +290,70 @@ test('no-JS path: lobby renders and posts without JavaScript', { skip: engineSki
     assert.ok(html.includes(text), 'posted message is rendered server-side');
     assert.ok(html.includes(nick), 'posted nickname is rendered');
     assert.equal(await page.locator('#fatal').count(), 0, 'no fatal overlay');
+  } finally {
+    await browser.close();
+    await srv.stop();
+  }
+});
+
+test('MOD dialog: wrong password, right password, Leave mod (lobby + private)', { skip: engineSkip('chromium') }, async () => {
+  const password = 'browser-mod-password-42';
+  const srv = await startServer({
+    UMBRA_MOD_PASSWORD_FILE: writeModPasswordFile(password),
+    UMBRA_MOD_DELAY_MS: '25',
+  });
+  const browser = await playwright.chromium.launch();
+  try {
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    await page.goto(`${srv.base}/r/lobby`, { waitUntil: 'domcontentloaded' });
+    await page.waitForFunction(() => document.getElementById('mod-btn')?.textContent.trim() === 'MOD');
+
+    await page.click('#mod-btn');
+    await page.waitForFunction(() => document.getElementById('mod-dialog')?.open === true);
+
+    await page.fill('#mod-password', 'wrong-password-42');
+    await page.click('#mod-unlock');
+    await page.waitForFunction(
+      () => document.getElementById('mod-error')?.textContent.trim() === 'wrong password',
+    );
+
+    await page.fill('#mod-password', password);
+    await page.click('#mod-unlock');
+    await page.waitForFunction(
+      () => document.getElementById('mod-btn')?.textContent.trim() === 'Leave mod' &&
+        document.getElementById('mod-tools')?.hidden === false,
+    );
+
+    // Per-message moderator control appears on my own message.
+    await page.fill('#input', 'moderator me');
+    await page.click('#send');
+    await page.waitForSelector('.msg-delete', { timeout: 10_000 });
+
+    // Same browser/session in a private room: already moderator there too.
+    const slug = 'browsermod12';
+    const created = await fetch(`${srv.base}/api/rooms`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ slug }),
+    });
+    assert.equal(created.status, 201);
+    await page.goto(`${srv.base}/r/${slug}`, { waitUntil: 'domcontentloaded' });
+    await page.waitForFunction(
+      () => document.getElementById('mod-btn')?.textContent.trim() === 'Leave mod',
+      null,
+      { timeout: 10_000 },
+    );
+
+    // Leave mod drops the badge and toolbar.
+    await page.click('#mod-btn');
+    await page.waitForFunction(
+      () => document.getElementById('mod-btn')?.textContent.trim() === 'MOD' &&
+        document.getElementById('mod-tools')?.hidden === true &&
+        document.getElementById('mod-badge-slot')?.hidden === true,
+      null,
+      { timeout: 10_000 },
+    );
   } finally {
     await browser.close();
     await srv.stop();

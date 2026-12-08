@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createServer as netServer, connect as netConnect } from 'node:net';
 import { readFile } from 'node:fs/promises';
-import { createHash, randomBytes } from 'node:crypto';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { scryptSync, randomBytes } from 'node:crypto';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -78,6 +80,7 @@ async function startServer(extraEnv = {}) {
   return {
     mainPort,
     healthPort,
+    getLogs: () => logs,
     base: `http://127.0.0.1:${mainPort}`,
     async health() {
       return (await fetch(`http://127.0.0.1:${healthPort}/health`)).json();
@@ -144,6 +147,29 @@ function httpClient(base, slug) {
       });
       return { status: res.status, data: await json(res) };
     },
+    async loginMod(password) {
+      const res = await req('/mod/login', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ password, room: slug, sid: jar.get('umbra_sid') || undefined }),
+      });
+      return { status: res.status, data: await json(res) };
+    },
+    async logoutMod() {
+      const res = await req('/mod/logout', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ room: slug, sid: jar.get('umbra_sid') || undefined }),
+      });
+      return { status: res.status, data: await json(res) };
+    },
+    async postFormTo(pathname, fields) {
+      return req(pathname, {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams(fields),
+      });
+    },
     async mod(payload) {
       const res = await req(`/r/${slug}/mod`, {
         method: 'POST',
@@ -153,6 +179,22 @@ function httpClient(base, slug) {
       return { status: res.status, data: await json(res) };
     },
   };
+}
+
+const MOD_PASSWORD = 'correct-horse-battery-staple-99';
+
+function writeModPasswordFile(password, file) {
+  const salt = randomBytes(16);
+  const hash = scryptSync(password, salt, 32, { N: 16384, r: 8, p: 1 });
+  const line = `scrypt$16384$8$1$${salt.toString('base64')}$${hash.toString('base64')}\n`;
+  if (file) {
+    writeFileSync(file, line, { mode: 0o600 });
+    return file;
+  }
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'umbra-mod-'));
+  const target = path.join(dir, 'mod-password-hash');
+  writeFileSync(target, line, { mode: 0o600 });
+  return target;
 }
 
 async function createRoom(base, slug) {
@@ -342,73 +384,249 @@ test('global room cap and idle room eviction', async () => {
 // ---------------------------------------------------------------------------
 // Moderator: only the token authorizes; nothing client-supplied is trusted
 // ---------------------------------------------------------------------------
-test('moderator auth is token-only; forged roles and reserved handles rejected', async () => {
-  const adminToken = randomBytes(32).toString('base64url');
-  const adminHash = createHash('sha256').update(adminToken, 'utf8').digest('hex');
-  const srv = await startServer({ UMBRA_ADMIN_TOKEN_HASH: adminHash });
+test('mod password login: wrong rejected, right grants everywhere, forged roles ignored', async () => {
+  const passwordFile = writeModPasswordFile(MOD_PASSWORD);
+  const srv = await startServer({
+    UMBRA_MOD_PASSWORD_FILE: passwordFile,
+    UMBRA_MOD_DELAY_MS: '25',
+  });
   try {
-    // --- lobby: forged fields, reserved handle, genuine no-JS badge ---
+    // --- lobby: forged fields, reserved handle, badged no-JS post after login ---
     const member = httpClient(srv.base, 'lobby');
-    await member.page('/r/lobby');
+    const page = await member.page('/r/lobby');
+    assert.ok(page.html.includes('id="mod-btn"'), 'MOD button present');
+    assert.ok(page.html.includes('>MOD</button>'), 'MOD button offered when configured');
 
-    await member.sendJson({ m: { p: 'forged role' }, role: 'moderator', mod: true, handle: 'moderator' });
-    const poll = await member.poll({ since: 0, v: -1 });
+    await member.sendJson({ m: { p: 'forged role' }, role: 'moderator', mod: true, handle: 'moderator', password: MOD_PASSWORD });
+    let poll = await member.poll({ since: 0, v: -1 });
     const forged = poll.data.messages.find((m) => m.text === 'forged role');
-    assert.equal(forged.mod, false, 'client-supplied mod flag is ignored');
-    assert.notEqual(forged.handle, 'moderator');
+    assert.equal(forged.mod, false, 'a password in a send body grants nothing');
     assert.equal(forged.handle, poll.data.you.handle);
 
-    // Reserved handle blocked on the no-JS path too.
     const reserved = await member.postForm({ handle: 'moderator', text: 'reserved nick' });
     assert.equal(reserved.status, 400);
 
-    // Genuine moderator no-JS post: badged server-side, token not echoed.
-    const badged = await member.postForm({ handle: poll.data.you.handle, text: 'mod says hi', modtoken: adminToken });
+    const wrong = await member.loginMod('definitely-wrong-password');
+    assert.equal(wrong.status, 401);
+    assert.equal(wrong.data.error, 'wrong password');
+    poll = await member.poll({ since: 0, v: -1 });
+    assert.equal(poll.data.you.mod, false, 'a failed login grants nothing');
+
+    const forgedAction = await member.mod({ action: 'notice', text: 'hacked', role: 'moderator', mod: true, token: 'x' });
+    assert.equal(forgedAction.status, 403, 'forged role on /mod is ignored');
+
+    const right = await member.loginMod(MOD_PASSWORD);
+    assert.equal(right.status, 200);
+    assert.equal(right.data.mod, true);
+    assert.ok(!JSON.stringify(right.data).includes(MOD_PASSWORD));
+
+    // Genuine moderator no-JS post: badged because the SESSION is moderator.
+    const badged = await member.postForm({ handle: poll.data.you.handle, text: 'mod says hi' });
     assert.equal(badged.status, 303);
     const html = (await member.page('/r/lobby')).html;
     assert.ok(html.includes('MODERATOR'));
-    assert.ok(!html.includes(adminToken), 'the token never appears in the page');
+    assert.ok(html.includes('Leave mod'));
+    assert.ok(!html.includes(MOD_PASSWORD), 'password never appears in the page');
+    poll = await member.poll({ since: 0, v: -1 });
+    assert.equal(poll.data.you.mod, true);
+    assert.ok(poll.data.messages.some((m) => m.text === 'mod says hi' && m.mod === true));
+    assert.ok(!JSON.stringify(poll.data).includes(MOD_PASSWORD), 'password never broadcast');
+    assert.ok(!srv.getLogs().includes(MOD_PASSWORD), 'password never logged');
 
-    // --- private room: only the room token authorizes ---
+    // Rights follow the session token into a private room (same cookie).
     const slug = randomSlug();
     const created = await createRoom(srv.base, slug);
     assert.equal(created.status, 201);
-    const modToken = created.data.modToken;
-    assert.match(modToken, /^[A-Za-z0-9_-]{43}$/);
+    assert.equal(created.data.modToken, undefined, 'no moderator token is minted anymore');
 
-    const mod = httpClient(srv.base, slug);
-    await mod.page();
-    for (const token of ['', randomBytes(32).toString('base64url'), createHash('sha256').update(modToken).digest('hex')]) {
-      const res = await mod.mod({ action: 'notice', text: 'hacked', token });
-      assert.equal(res.status, 403, `token ${token.slice(0, 4) || '(none)'} must be rejected`);
+    const priv = httpClient(srv.base, slug);
+    priv.jar.set('umbra_sid', member.jar.get('umbra_sid'));
+    await priv.page();
+    const privPoll = await priv.poll({ since: 0, v: -1 });
+    assert.equal(privPoll.data.you.mod, true, 'mod grant applies in every room');
+
+    // Plaintext in a private room is still refused (moderator included).
+    const plain = await priv.sendJson({ m: { p: 'must not land' } });
+    assert.equal(plain.status, 403);
+    const enc = await priv.sendJson({
+      m: { k: 'aes-gcm', iv: randomBytes(12).toString('base64url'), ct: randomBytes(24).toString('base64url') },
+    });
+    assert.equal(enc.status, 200);
+    const encPoll = await priv.poll({ since: enc.data.id - 1, v: -1 });
+    assert.equal(encPoll.data.messages[0].mod, true, 'ciphertext from a moderator is badged');
+
+    // Leave mod drops rights everywhere for this session.
+    const left = await member.logoutMod();
+    assert.equal(left.data.ok, true);
+    const afterLeave = await priv.poll({ since: 0, v: -1 });
+    assert.equal(afterLeave.data.you.mod, false, 'Leave mod revokes in every room');
+    assert.equal((await priv.mod({ action: 'notice', text: 'nope' })).status, 403);
+  } finally {
+    await srv.stop();
+  }
+});
+
+test('mod login delay is constant and lockout backs off exponentially', async () => {
+  const passwordFile = writeModPasswordFile(MOD_PASSWORD);
+  const srv = await startServer({
+    UMBRA_MOD_PASSWORD_FILE: passwordFile,
+    // Deliberately no UMBRA_MOD_DELAY_MS override here: assert the real ~1s.
+  });
+  try {
+    const c = httpClient(srv.base, 'lobby');
+    await c.page('/r/lobby');
+    const t0 = Date.now();
+    const wrong = await c.loginMod('wrong-password-1');
+    const elapsedWrong = Date.now() - t0;
+    assert.equal(wrong.status, 401);
+    assert.equal(wrong.data.error, 'wrong password');
+    assert.ok(elapsedWrong >= 900, `wrong attempt took ${elapsedWrong}ms`);
+    assert.ok(elapsedWrong < 4000, `wrong attempt took ${elapsedWrong}ms (should be ~1s)`);
+  } finally {
+    await srv.stop();
+  }
+});
+
+test('mod lockout: 5 failures lock, correct password is refused, backoff doubles', async () => {
+  const passwordFile = writeModPasswordFile(MOD_PASSWORD);
+  const srv = await startServer({
+    UMBRA_MOD_PASSWORD_FILE: passwordFile,
+    UMBRA_MOD_DELAY_MS: '20',
+    UMBRA_MOD_LOCK_BASE_MS: '700',
+  });
+  try {
+    const c = httpClient(srv.base, 'lobby');
+    await c.page('/r/lobby');
+
+    for (let i = 0; i < 5; i += 1) {
+      assert.equal((await c.loginMod(`wrong-${i}`)).status, 401);
     }
-    const denied = await mod.poll({ since: 0, v: -1 });
-    assert.equal(denied.data.you.mod, false, 'a denied attempt grants nothing');
-    assert.equal(denied.data.notice, '');
+    const locked = await c.loginMod(MOD_PASSWORD);
+    assert.equal(locked.status, 429);
+    assert.equal(locked.data.error, 'too many attempts, try later');
 
-    const ok = await mod.mod({ action: 'notice', text: 'verified', token: modToken });
-    assert.equal(ok.status, 200);
-    const after = await mod.poll({ since: 0, v: denied.data.v });
-    assert.equal(after.data.notice, 'verified');
-    assert.equal(after.data.you.mod, true);
-    assert.ok(!JSON.stringify(after.data).includes(modToken), 'token never broadcast');
+    await sleep(850); // first lock (700ms) expires
+    for (let i = 0; i < 5; i += 1) {
+      assert.equal((await c.loginMod(`wrong-again-${i}`)).status, 401);
+    }
+    // Second lock is doubled (~1.4s): still locked after the first duration.
+    await sleep(850);
+    assert.equal((await c.loginMod(MOD_PASSWORD)).status, 429);
+    await sleep(800);
+    assert.equal((await c.loginMod(MOD_PASSWORD)).status, 200);
+  } finally {
+    await srv.stop();
+  }
+});
+
+test('changing the mod password revokes live moderator sessions', async () => {
+  const passwordFile = writeModPasswordFile(MOD_PASSWORD);
+  const srv = await startServer({
+    UMBRA_MOD_PASSWORD_FILE: passwordFile,
+    UMBRA_MOD_DELAY_MS: '20',
+  });
+  try {
+    const c = httpClient(srv.base, 'lobby');
+    await c.page('/r/lobby');
+    assert.equal((await c.loginMod(MOD_PASSWORD)).status, 200);
+    assert.equal((await c.mod({ action: 'notice', text: 'before rotation' })).status, 200);
+
+    writeModPasswordFile('a-brand-new-password-42', passwordFile);
+
+    const poll = await c.poll({ since: 0, v: -1 });
+    assert.equal(poll.data.you.mod, false, 'old grant revoked on password change');
+    assert.equal((await c.mod({ action: 'notice', text: 'after rotation' })).status, 403);
+
+    assert.equal((await c.loginMod(MOD_PASSWORD)).status, 401, 'old password no longer works');
+    assert.equal((await c.loginMod('a-brand-new-password-42')).status, 200, 'new password works');
+  } finally {
+    await srv.stop();
+  }
+});
+
+test('no-JS /mod page: form login, controls via forms, logout', async () => {
+  const passwordFile = writeModPasswordFile(MOD_PASSWORD);
+  const srv = await startServer({
+    UMBRA_MOD_PASSWORD_FILE: passwordFile,
+    UMBRA_MOD_DELAY_MS: '20',
+  });
+  try {
+    const c = httpClient(srv.base, 'lobby');
+    await c.page('/r/lobby');
+
+    const page = await c.page('/mod?room=lobby');
+    assert.equal(page.status, 200);
+    assert.match(page.html, /name="password" type="password" autocomplete="off"/);
+    assert.ok(page.html.includes('>Unlock</button>'));
+
+    const wrong = await c.req('/r/lobby/mod/login', {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ password: 'nope-nope-nope' }),
+    });
+    assert.equal(wrong.status, 401);
+    const wrongHtml = await wrong.text();
+    assert.ok(wrongHtml.includes('wrong password'));
+    assert.ok(!wrongHtml.includes('nope-nope-nope'));
+
+    const right = await c.req('/r/lobby/mod/login', {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ password: MOD_PASSWORD }),
+    });
+    assert.equal(right.status, 303);
+    assert.equal(right.headers.get('location'), '/r/lobby');
+
+    const control = await c.page('/mod?room=lobby');
+    assert.ok(control.html.includes('Leave mod'));
+    assert.ok(control.html.includes('name="action" value="notice"'));
+
+    const notice = await c.postFormTo('/r/lobby/mod', { action: 'notice', text: 'no-js notice' });
+    assert.equal(notice.status, 303);
+    assert.ok((await c.page('/mod?room=lobby')).html.includes('no-js notice'));
+
+    const out = await c.postFormTo('/r/lobby/mod/logout', {});
+    assert.equal(out.status, 303);
+    const again = await c.page('/mod?room=lobby');
+    assert.ok(again.html.includes('>Unlock</button>'), 'logged out: login form is back');
+  } finally {
+    await srv.stop();
+  }
+});
+
+test('mod login disabled without a password file', async () => {
+  const srv = await startServer({
+    UMBRA_MOD_PASSWORD_FILE: '/nonexistent/umbra-test/mod-password-hash',
+    UMBRA_MOD_DELAY_MS: '20',
+  });
+  try {
+    const c = httpClient(srv.base, 'lobby');
+    const page = await c.page('/r/lobby');
+    assert.ok(page.html.includes('mod not configured'));
+    const login = await c.loginMod('anything-at-all-12');
+    assert.equal(login.status, 403);
+    assert.equal(login.data.error, 'mod not configured');
+    assert.equal((await c.mod({ action: 'notice', text: 'x' })).status, 403);
   } finally {
     await srv.stop();
   }
 });
 
 // ---------------------------------------------------------------------------
-// Moderator privileges (instance admin in the lobby), all via POST + poll
+// Moderator privileges (password login in the lobby), all via POST + poll
 // ---------------------------------------------------------------------------
 test('moderator actions apply by session token and reach clients via poll', async () => {
-  const adminToken = randomBytes(32).toString('base64url');
-  const adminHash = createHash('sha256').update(adminToken, 'utf8').digest('hex');
-  const srv = await startServer({ UMBRA_ADMIN_TOKEN_HASH: adminHash });
+  const passwordFile = writeModPasswordFile(MOD_PASSWORD);
+  const srv = await startServer({
+    UMBRA_MOD_PASSWORD_FILE: passwordFile,
+    UMBRA_MOD_DELAY_MS: '20',
+  });
   try {
     const admin = httpClient(srv.base, 'lobby');
     const alice = httpClient(srv.base, 'lobby');
     const bob = httpClient(srv.base, 'lobby');
     for (const c of [admin, alice, bob]) await c.page('/r/lobby');
+    assert.equal((await admin.loginMod(MOD_PASSWORD)).status, 200);
 
     const alicePoll = await alice.poll({ since: 0, v: -1 });
     const bobPoll = await bob.poll({ since: 0, v: -1 });
@@ -416,29 +634,29 @@ test('moderator actions apply by session token and reach clients via poll', asyn
     const bobSid = bobPoll.data.sid;
 
     // Notice + lock
-    assert.equal((await admin.mod({ action: 'notice', text: 'be kind', token: adminToken })).status, 200);
-    assert.equal((await admin.mod({ action: 'lock', locked: true, token: adminToken })).status, 200);
+    assert.equal((await admin.mod({ action: 'notice', text: 'be kind' })).status, 200);
+    assert.equal((await admin.mod({ action: 'lock', locked: true })).status, 200);
     let p = await bob.poll({ since: 0, v: bobPoll.data.v });
     assert.equal(p.data.notice, 'be kind');
     assert.equal(p.data.locked, true);
     assert.equal((await bob.sendJson({ m: { p: 'while locked' } })).status, 403);
     assert.equal((await admin.sendJson({ m: { p: 'admin while locked' } })).status, 200);
-    await admin.mod({ action: 'lock', locked: false, token: adminToken });
+    await admin.mod({ action: 'lock', locked: false });
 
     // Mute / unmute
-    await admin.mod({ action: 'mute', sid: aliceSid, token: adminToken });
+    await admin.mod({ action: 'mute', sid: aliceSid });
     assert.equal((await alice.sendJson({ m: { p: 'muted text' } })).status, 403);
-    await admin.mod({ action: 'unmute', sid: aliceSid, token: adminToken });
+    await admin.mod({ action: 'unmute', sid: aliceSid });
     assert.equal((await alice.sendJson({ m: { p: 'unmuted text' } })).status, 200);
 
     // Delete by id (works on any message, ciphertext or not)
     const doomed = await bob.sendJson({ m: { p: 'delete me' } });
-    await admin.mod({ action: 'delete', id: doomed.data.id, token: adminToken });
+    await admin.mod({ action: 'delete', id: doomed.data.id });
     p = await bob.poll({ since: doomed.data.id - 1, v: -1 });
     assert.ok(p.data.removed.includes(doomed.data.id) || p.data.messages.some((m) => m.id === doomed.data.id && m.kind === 'removed'));
 
     // Kick removes the session; the same cookie comes back as a new identity.
-    await admin.mod({ action: 'kick', sid: aliceSid, token: adminToken });
+    await admin.mod({ action: 'kick', sid: aliceSid });
     const aliceBack = await alice.poll({ since: 0, v: -1 });
     // Kick clears the member's session (presence + nickname). The browser
     // keeps its cookie, so it returns as a fresh identity, not a ban.
@@ -446,7 +664,7 @@ test('moderator actions apply by session token and reach clients via poll', asyn
 
     // Ban is per session token: that token gets 403 on every request after.
     const freshBob = await bob.poll({ since: 0, v: -1 });
-    await admin.mod({ action: 'ban', sid: bobSid, token: adminToken });
+    await admin.mod({ action: 'ban', sid: bobSid });
     assert.equal((await bob.poll({ since: 0, v: -1 })).status, 403);
     assert.equal((await bob.sendJson({ m: { p: 'banned text' } })).status, 403);
     // A different token (alice's new one) is unaffected.
@@ -455,22 +673,22 @@ test('moderator actions apply by session token and reach clients via poll', asyn
 
     // Clear
     const before = await admin.poll({ since: 0, v: -1 });
-    await admin.mod({ action: 'clear', token: adminToken });
+    await admin.mod({ action: 'clear' });
     const after = await admin.poll({ since: 0, v: before.data.v });
     assert.ok(after.data.cleared > 0);
 
     // The lobby cannot be closed; a private room can.
-    assert.equal((await admin.mod({ action: 'close', token: adminToken })).data.ok, false);
+    assert.equal((await admin.mod({ action: 'close' })).data.ok, false);
     assert.equal((await fetch(`${srv.base}/r/lobby`)).status, 200);
 
     const privateSlug = randomSlug();
-    const priv = await createRoom(srv.base, privateSlug);
+    await createRoom(srv.base, privateSlug);
     const privAdmin = httpClient(srv.base, privateSlug);
     await privAdmin.page();
-    const closed = await privAdmin.mod({ action: 'close', token: adminToken });
+    assert.equal((await privAdmin.loginMod(MOD_PASSWORD)).status, 200);
+    const closed = await privAdmin.mod({ action: 'close' });
     assert.equal(closed.data.ok, true);
     assert.equal((await fetch(`${srv.base}/r/${privateSlug}`)).status, 404);
-    assert.ok(priv.data.modToken);
   } finally {
     await srv.stop();
   }

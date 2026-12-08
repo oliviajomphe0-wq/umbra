@@ -10,11 +10,13 @@ services:
       PORT: "3000"
       HEALTH_PORT: "3001"
       ONION_HOSTNAME_FILE: /shared/hostname
-      # Optional instance admin (sha256 hex of an operator token; empty = off,
-      # only the per-room moderator token works). See README "instance admin".
-      UMBRA_ADMIN_TOKEN_HASH: ${UMBRA_ADMIN_TOKEN_HASH:-}
+      # Moderator password hash (scrypt). Create it on the host with
+      # UMBRA_MOD_PASSWORD_FILE=./mod-password-hash bash scripts/set-mod-password.sh
+      # first; a missing file disables MOD login.
+      UMBRA_MOD_PASSWORD_FILE: /run/umbra/mod-password-hash
     volumes:
       - onion-address:/shared:ro
+      - ${UMBRA_MOD_PASSWORD_HOST_FILE:-./mod-password-hash}:/run/umbra/mod-password-hash:ro
     networks:
       - umbra
     # Only reachable by tor on the internal network. No ports are published.

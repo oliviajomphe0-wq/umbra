@@ -172,65 +172,53 @@ live in `~/.umbra/tor/` on the phone. Wipe everything by deleting the `umbra` fo
 Rooms joined from the sidebar are just the slug — no key — so they open locked. Paste the
 invite link (or the `#k=…` value) into the unlock box to read and write.
 
-### Moderation (no accounts, no passwords)
+### Moderation (password login, no accounts)
 
-Whoever creates a room becomes its moderator. The server generates a 32-byte moderator token
-and shows it **exactly once**, in a private moderator link ending in `#mod=…`:
+Moderation is instance-wide and password-based. There are no per-room moderator tokens and
+no accounts. The operator sets the password once — on the phone in Termux:
 
-- With JavaScript on, creating a room lands you in it with both fragments
-  (`#k=…&mod=…`) — bookmark that exact page. The room's *Copy invite* link deliberately
-  leaves `#mod=` out, so sharing invites never shares moderation.
-- With JavaScript off, creation shows a one-time page with the moderator link instead.
+```bash
+bash scripts/set-mod-password.sh
+bash scripts/termux-start.sh   # restart Umbra (the start script points at ~/.umbra/mod-password-hash)
+```
 
-The fragment is never sent to the server in a URL; the browser presents the token in a
-`POST /r/<slug>/mod` body and the server verifies it against the stored **sha256 hash** — the
-plaintext token is never stored. If you lose the moderator link there is no recovery: the
-room simply has no moderator until it expires. Anyone holding the link *is* the moderator,
-so treat it like a password.
+The script prompts silently twice, requires at least 12 characters, and writes only a scrypt
+hash (per-hash salt) with mode 600 to `~/.umbra/mod-password-hash` (override with
+`UMBRA_MOD_PASSWORD_FILE`). The plaintext is never stored, logged, or echoed. With Docker,
+generate `./mod-password-hash` on the host the same way (`UMBRA_MOD_PASSWORD_FILE=./mod-password-hash`)
+and Compose mounts it read-only. Changing the file revokes every live moderator session
+immediately; removing it disables MOD login.
 
-Moderators get a server-stamped **MODERATOR** badge (accent pill + shield) next to their
-handle, in the member list and the header, plus a toolbar with:
+In every room header there is a **MOD** button (disabled as “mod not configured” when no hash
+file exists). Tapping it opens a small password dialog. On success your session gets the
+**MODERATOR** badge, the toolbar and per-message controls, and the button becomes **Leave
+mod** — tapping it drops moderator rights for this session. Rights last 12 hours, apply in
+every room on this instance, and end on server restart; in private rooms a moderator still
+sees only ciphertext. A wrong password shows only “wrong password”.
+
+The password is posted to `POST /mod/login` in the request body (never a URL or fragment) and
+verified against the scrypt hash with `crypto.timingSafeEqual`. Every attempt takes a constant
+~1 second. Five failures within 10 minutes trigger a global lockout with exponential backoff
+(1, 2, 4 … minutes, up to 1 hour) — during lockout even the right password gets only
+“too many attempts, try later”, with no hint about the password. Because every visitor looks
+like the same address over Tor, the limit is instance-wide rather than per-IP.
+
+Moderators get the toolbar with:
 
 - delete any message by id (users see “message removed by moderator”) — works on ciphertext,
 - kick / mute / ban a member (bans are by session token, never IP),
 - lock the room, clear all messages, close the room, set a pinned notice.
 
-Every action is authorized by the token alone and applied to the target's session token;
-client-supplied “role” fields are ignored, and the handle `moderator` (and look-alikes) can
-never be chosen or assigned. Clients learn the result from their next poll. In the no-JS
-fallback, paste the token into the optional moderator-token field to post with the badge;
-the full toolbar needs the JS client.
+Every action is authorized by the session's moderator flag — set only by login, never by a
+client-supplied role field — and applied to the target's session token. The handle
+`moderator` (and look-alikes) can never be chosen, so the badge cannot be faked. Clients
+learn results from their next poll. With JavaScript off, use the separate **/mod** page for
+each room: the same password form logs your session in, and the same controls are plain forms.
 
 Reloads never create rooms and never change your identity: JS mode uses long-polling
 exclusively (the auto-refresh meta tag exists only inside `<noscript>`), and the session
-token survives reloads via the cookie. The client keeps the moderator token, room key and
-last handle in tab-scoped `sessionStorage`.
-
-**Instance admin (optional, off by default).** Set `UMBRA_ADMIN_TOKEN_HASH` to the sha256 hex
-of an operator-chosen token and that token moderates *every* room on the instance:
-
-```bash
-TOKEN=$(node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))")
-echo "$TOKEN"   # save this safely — it is shown once
-printf %s "$TOKEN" | sha256sum   # put this hex value in UMBRA_ADMIN_TOKEN_HASH
-```
-
-Append `&mod=$TOKEN` to any room link (including `/r/lobby#mod=$TOKEN`) to act as admin
-there, with the MODERATOR badge. Unset = no instance admin — per-room moderator tokens
-still work as before. This option exists and is tested (admin in lobby + private rooms).
-
-On **Termux (phone)**, the start script reads the hash from a file, so no env juggling is
-needed — once, in Termux:
-
-```bash
-TOKEN=$(node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))")
-echo "$TOKEN"   # save this admin token safely — shown once
-printf %s "$TOKEN" | sha256sum | cut -d' ' -f1 > ~/.umbra/admin-token-hash
-bash scripts/termux-start.sh   # picks the file up automatically
-```
-
-With Docker, pass `-e UMBRA_ADMIN_TOKEN_HASH=…` (or set it in the compose environment) the
-same way. Removing the file/env and restarting turns the instance admin off.
+token survives reloads via the cookie. The client keeps the room key and last handle in
+tab-scoped `sessionStorage`.
 
 ---
 
@@ -253,7 +241,7 @@ each other.
    ciphertext envelope is capped at 4,000 base64url characters server-side.
 
 Keys are not stored in `localStorage` or anywhere on disk. In JS mode the tab also keeps a
-copy in `sessionStorage` (room key, moderator token, assigned handle — tab-scoped only,
+copy in `sessionStorage` (room key, assigned handle — tab-scoped only,
 gone when the tab closes) so reloads don't drop your identity; the fragment remains the
 portable copy. Losing both loses the room's history for you.
 
@@ -273,13 +261,10 @@ With JS enabled the private-room header marker disappears as soon as the room is
 end-to-end encrypted (key present or ciphertext history).
 
 The fallback keeps a stable handle across refreshes by carrying it in the refresh URL
-(`?h=…&c=…`). Unsent drafts are cleared by each refresh. Moderators in no-JS mode paste the
-token into the optional field when posting once; the server then sets a room-scoped,
-HttpOnly session cookie (`Path=/r/<slug>`, 24h, `SameSite=Strict`) carrying a random session
-id it recognizes from memory — the moderator token itself is never put in a URL or in the
-cookie, and the cookie dies with the room. That cookie is the one deliberate exception to
-“no cookies”: it is what keeps moderator rights across no-JS refreshes without ever exposing
-the token.
+(`?h=…&c=…`). Unsent drafts are cleared by each refresh. Moderators in no-JS mode use the
+**/mod** page: posting the password there marks the session cookie (`umbra_sid`,
+`SameSite=Strict`) as moderator server-side, so rights survive refreshes with the password
+never in a URL.
 
 ---
 
@@ -290,13 +275,13 @@ the token.
 | No access logs | Fastify runs with `logger: false`, request logging disabled; socket errors are swallowed |
 | No IP handling | The app never reads or stores client IPs; behind Tor they are proxy addresses anyway |
 | Health endpoint isolation | `/health` runs on loopback port 3001 inside the `app` container only; Tor forwards just `80 -> app:3000`, so health is unreachable via the onion service (and `/health` on the public port returns 404) |
-| No cookies / storage (two scoped exceptions) | Session identity is a random HttpOnly `SameSite=Strict` cookie scoped to the room path (`umbra_sid`; a `sessionStorage` sid is the fallback when cookies are blocked). The no-JS moderator session is the second (`umbra_mod`, random id, never the token). No content is ever stored client-side beyond the URL fragment and tab-scoped `sessionStorage` |
+| Session cookie only | Session identity is a random HttpOnly `SameSite=Strict` cookie (`umbra_sid`, `Path=/`; a `sessionStorage` sid is the fallback when cookies are blocked). Moderator rights are a server-side flag on that session after password login — there is no moderator cookie or token. No content is ever stored client-side beyond the URL fragment and tab-scoped `sessionStorage` |
 | No analytics / CDNs / external requests | Inter and JetBrains Mono are self-hosted woff2; all CSS/JS is local |
 | Strict headers | CSP `default-src 'self'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'`, `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`, `Permissions-Policy`, COOP, `X-Frame-Options: DENY` |
 | XSS | Rendered text uses `textContent` only, never `innerHTML`; server templates escape every interpolation |
 | Rate limiting | Token bucket per session: 3 msg/s sustained, burst 6; max 2,000 chars per message; sends are idempotent per client id |
 | Capacity limits | 500 messages per room, 200 rooms (further creation gets 503), rooms idle >24h evicted, 60 new rooms per minute, long-poll waiters capped |
-| Moderation without accounts | Per-room moderator token (32 random bytes) shown once as a `#mod=` fragment link; server stores only its sha256 hash, verifies it on `POST /mod`, and stamps the MODERATOR badge itself. Client-supplied roles are ignored; the handle `moderator` is reserved. Optional instance admin via `UMBRA_ADMIN_TOKEN_HASH` (unset = off) |
+| Moderation without accounts | Instance password login: `POST /mod/login` verifies a scrypt hash file (`UMBRA_MOD_PASSWORD_FILE`, default `~/.umbra/mod-password-hash`) with `timingSafeEqual`, a constant ~1 s delay on every attempt, and a global 5-fails/10-min lockout with exponential backoff (1 min → 1 h). Success flags the session token for 12 h (all rooms); Leave mod, expiry, restart, or a password change revoke it. The server stamps the MODERATOR badge itself; client-supplied roles are ignored and `moderator` is a reserved handle |
 | Presence without connections | Last-seen per session token: active < 90 s, idle < 6 h (dimmed), gone after 6 h (configurable). Count = active + idle; no join/leave broadcasts to flap |
 | Stateless transport | HTTP long-polling only (`UMBRA_POLL_MS`, 25 s hold): a dropped or failed request changes nothing; clients retry with jittered backoff; message ids are monotonic per room so nothing is lost or duplicated |
 
@@ -312,7 +297,10 @@ the token.
 | `GET` | `/r/:slug/poll` | **long-poll** transport: `since=<message id>&v=<state version>&sid=<session>`; holds up to 25 s, returns on change |
 | `POST` | `/r/:slug/send` | send a message (`{ cid, m }` JSON, or form fields for no-JS); idempotent per `cid` |
 | `POST` | `/r/:slug/nick` | change the lobby nickname of *this* session |
-| `POST` | `/r/:slug/mod` | moderator actions (`{ token, action, ... }`); results arrive via poll |
+| `GET` | `/mod?room=<slug>` | no-JS moderator page (password form + control forms) |
+| `POST` | `/mod/login` | password login (body only; also `/r/:slug/mod/login`); constant ~1 s delay, lockout after repeated failures |
+| `POST` | `/mod/logout` | leave mod for this session (also `/r/:slug/mod/logout`) |
+| `POST` | `/r/:slug/mod` | moderator actions (`{ action, ... }`, session-flag authorized); results arrive via poll |
 | `POST` | `/rooms` | create room from a plain form |
 | `POST` | `/api/rooms` | create room from JS (`{ "slug": "..." }`) |
 | `GET` | `/api/circuit` | current onion address for the sidebar |
@@ -438,6 +426,7 @@ npm test            # integration tests over real HTTP: health isolation, TTL ex
                     # messages), fake-clock 2h disappearance, idle stability
 npm run test:backup # age backup/restore round-trip with a stubbed docker
                     # (needs: age, util-linux `script`)
+npm run test:modpass # set-mod-password.sh under a pty (silent reads, 0600 scrypt file)
 ```
 
 The integration tests spawn the real server on ephemeral ports, so they exercise the actual
@@ -508,35 +497,38 @@ knowing which is which matters more than the marketing version.
   encrypted mode the server assigns a handle per session, but handles prove nothing; in
   the plaintext fallback anyone can submit any handle at all. Content, not identity, is the
   only signal — and anyone with the invite link is a full participant. The one exception is
-  the MODERATOR badge: the server stamps it only after verifying a token hash, and the handle
+  the MODERATOR badge: the server stamps it only after a verified password login, and the handle
   `moderator` itself is reserved so nobody can fake the look of it.
 - **Session-token theft.** Your presence, nickname, mute and ban status hang off a bearer
   cookie (`umbra_sid`). Someone who can read that cookie (malware, a shared device, a copied
   browser profile) can act as you until it expires; there is no second factor. Clearing it
   gives you a fresh anonymous identity, which also means moderation bans are best-effort
   against anyone willing to reset their identity.
-- **Moderator token loss (and theft).** Moderation rights are a bearer secret with no reset:
-  lose the `#mod=…` link and that room has no moderator until it expires (there is no
-  “forgot password” flow to abuse). Conversely, anyone who obtains the link — browser
-  history, a screenshot, a forwarded URL — holds full moderator power for the room's lifetime:
-  deleting history, locking people out, closing the room. Treat moderator links with the same
-  care as room keys, and never include them in invites meant for members. In JS mode the
-  token also sits in tab-scoped `sessionStorage` (readable by any script running in the
-  page — another reason a compromised page is fatal), and in no-JS mode a room-scoped
-  HttpOnly session cookie keeps you moderator across refreshes; that cookie's random id is
-  itself a bearer secret for the room's moderator rights until it expires with the room.
+- **The moderator password is full control.** Anyone who learns it — shoulder-surfed,
+  logged, reused from a breached site — can log in as moderator in every room: deleting
+  history, locking people out, closing rooms. There is no per-person accountability to
+  fall back on. Use a long, unique password (12+ characters is the enforced minimum; a
+  passphrase is better), never reuse it anywhere else, and rotate it with
+  `scripts/set-mod-password.sh` if it may have leaked — rotation revokes every live
+  moderator session. Failed guesses are throttled instance-wide (5 per 10 minutes, then
+  exponential lockout up to 1 hour, ~1 s constant delay), but that slows guessing; it does
+  not save a weak password against patient offline-verification-free guessing over Tor.
+- **Moderator sessions are bearer sessions.** A successful login flags the session cookie
+  for 12 hours. Anyone who can read that cookie (malware, a shared device) is moderator
+  until “Leave mod”, expiry, restart, or a password change. Treat a logged-in browser like
+  the password itself.
 - **The moderator sees the same ciphertext as everyone else.** Moderation changes nothing
   about confidentiality: a moderator without the room key (`#k=…`) cannot read encrypted
   messages — delete-by-id and clearing work precisely because they need no decryption. A
-  moderator is trusted for *availability and room hygiene*, not for secrecy; if the creator’s
-  bookmarked link contains both fragments, that one link is both keys, and losing it loses
-  both. (The optional instance-admin token is broader still: one leak moderates every room.)
+  moderator is trusted for *availability and room hygiene*, not for secrecy. The password
+  is instance-wide, so one leak moderates every room: losing it loses moderation
+  everywhere until you rotate it (which also kicks out every current moderator session).
 - **The lobby is public plaintext.** Everyone who can reach the onion address can read it,
   and the server sees every message in the clear — the header says so, but treat anything
   posted there as published. Lobby nicknames are unauthenticated cosmetics: anyone can take
   a free nickname, and uniqueness only holds among currently-present users, so a nickname
-  proves nothing about who someone is (the server-stamped MODERATOR badge, backed by a token
-  hash, remains the only verified mark).
+  proves nothing about who someone is (the server-stamped MODERATOR badge, backed by a
+  verified password login, remains the only verified mark).
 - **Room enumeration.** The landing page lists live room slugs to any visitor. Slugs are
   12 random characters, so they are not trivially guessable, but "knowing the address" should
   not be treated as secrecy for a room's existence.
@@ -563,7 +555,7 @@ knowing which is which matters more than the marketing version.
 - This code has **not** had an independent security audit. It is small and readable on
   purpose, but treat that as a starting point for review, not a guarantee.
 
-No cookies, no analytics, no CDN, no fonts fetched from anyone else. That is the whole point.
+No analytics, no CDN, no fonts fetched from anyone else. That is the whole point.
 
 ---
 

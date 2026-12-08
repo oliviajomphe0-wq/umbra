@@ -99,6 +99,7 @@ export function layout({
   bodyClass = '',
   dataRoom = '',
   dataKind = '',
+  dataModConfigured = '',
   head = '',
 }) {
   return `<!doctype html>
@@ -113,7 +114,7 @@ export function layout({
 <link rel="stylesheet" href="/styles.css">
 ${head}
 </head>
-<body class="${esc(bodyClass)}" data-room="${esc(dataRoom)}" data-kind="${esc(dataKind)}">
+<body class="${esc(bodyClass)}" data-room="${esc(dataRoom)}" data-kind="${esc(dataKind)}" data-mod-configured="${esc(dataModConfigured)}">
 <button class="menu-btn" id="menu-btn" type="button" aria-label="Toggle sidebar" aria-controls="sidebar" aria-expanded="false">
   <span></span><span></span>
 </button>
@@ -216,7 +217,7 @@ function messageHtml(m, isLobby = false) {
 </article>`;
 }
 
-export function roomPage({ onion, rooms, room, handle, color, present, members = [], notice = '', locked = false, kind = 'private', refreshSeconds = 20 }) {
+export function roomPage({ onion, rooms, room, handle, color, present, members = [], notice = '', locked = false, kind = 'private', refreshSeconds = 20, isMod = false, modConfigured = false }) {
   const isLobby = kind === 'lobby';
   const recent = room.messages.slice(-80);
   // Persistent UNENCRYPTED marker in the header.
@@ -251,14 +252,34 @@ export function roomPage({ onion, rooms, room, handle, color, present, members =
       <span class="pill live"><span class="pill-dot"></span><span id="presence">${present}</span>&nbsp;present</span>
       ${plainPill}
       ${lockedPill}
-      <span id="mod-badge-slot" hidden>${modBadgeHtml()}</span>
+      <span id="mod-badge-slot"${isMod ? '' : ' hidden'}>${modBadgeHtml()}</span>
       <span class="pill mono">24h ttl</span>
     </div>
     <div class="room-actions">
       <span class="conn" id="conn"><span class="conn-dot"></span><span id="conn-text">connecting</span></span>
+      ${isMod
+        ? '<button class="btn btn-ghost btn-sm" id="mod-btn" type="button">Leave mod</button>'
+        : modConfigured
+          ? '<button class="btn btn-ghost btn-sm" id="mod-btn" type="button">MOD</button>'
+          : '<button class="btn btn-ghost btn-sm" id="mod-btn" type="button" disabled>mod not configured</button>'}
+      <noscript><a class="btn btn-ghost btn-sm" href="/mod?room=${esc(room.slug)}">MOD</a></noscript>
       ${isLobby ? '' : '<button class="btn btn-ghost btn-sm" id="copy-invite" type="button">Copy invite</button>'}
     </div>
   </header>
+
+  <dialog class="mod-dialog" id="mod-dialog" aria-labelledby="mod-dialog-title">
+    <form id="mod-login-form" method="post" action="/r/${esc(room.slug)}/mod/login">
+      <h2 class="mod-dialog-title" id="mod-dialog-title">Moderator login</h2>
+      <p class="mod-error" id="mod-error" hidden></p>
+      <label class="mod-field">Password
+        <input class="input mono" id="mod-password" name="password" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+      </label>
+      <div class="mod-dialog-actions">
+        <button class="btn btn-ghost btn-sm" id="mod-cancel" type="button">Cancel</button>
+        <button class="btn btn-primary btn-sm" id="mod-unlock" type="submit">Unlock</button>
+      </div>
+    </form>
+  </dialog>
 
   <div class="banner" id="banner" hidden></div>
 
@@ -282,7 +303,7 @@ export function roomPage({ onion, rooms, room, handle, color, present, members =
     <p class="nick-error" id="nick-error" hidden></p>
   </div>` : ''}
 
-  <div class="mod-tools" id="mod-tools" hidden>
+  <div class="mod-tools" id="mod-tools"${isMod ? '' : ' hidden'}>
     <span class="mod-tools-title">Moderator</span>
     <button class="btn btn-ghost btn-sm" id="mod-lock" type="button">Lock room</button>
     <button class="btn btn-ghost btn-sm" id="mod-clear" type="button">Clear messages</button>
@@ -296,8 +317,8 @@ export function roomPage({ onion, rooms, room, handle, color, present, members =
 
   <noscript>
     ${isLobby
-      ? '<div class="noscript-warn">JavaScript is off. This is the public lobby: posts are plaintext (the header says so). Pick your nickname in the composer below \u2014 it is checked when you post \u2014 and this page reloads every 15 seconds (clearing an unsent draft). Moderators: paste the instance admin token into the optional field when posting once to keep moderator rights across refreshes.</div>'
-      : '<div class="noscript-warn">JavaScript is off. Private rooms only accept encrypted messages, which need JavaScript \u2014 this form cannot post here. The public lobby (/r/lobby) is plaintext and works without JavaScript. Encrypted history stays locked here.</div>'}
+      ? `<div class="noscript-warn">JavaScript is off. This is the public lobby: posts are plaintext (the header says so). Pick your nickname in the composer below \u2014 it is checked when you post \u2014 and this page reloads every ${Number(refreshSeconds) || 20} seconds (clearing an unsent draft). Moderators: use the MOD link above to log in; your session stays moderator until you leave mod or 12 hours pass.</div>`
+      : '<div class="noscript-warn">JavaScript is off. Private rooms only accept encrypted messages, which need JavaScript \u2014 this form cannot post here. The public lobby (/r/lobby) is plaintext and works without JavaScript. Encrypted history stays locked here. Moderators can still review controls on the MOD page linked above.</div>'}
   </noscript>
 
   <div class="messages" id="messages" aria-live="polite">
@@ -323,10 +344,6 @@ export function roomPage({ onion, rooms, room, handle, color, present, members =
         ? `<input class="nick-input mono" id="nick-input" name="handle" value="${esc(handle)}" maxlength="20" autocomplete="off" spellcheck="false" aria-label="Nickname">`
         : `<input type="hidden" name="handle" value="${esc(handle)}">`}
       <input type="hidden" name="color" value="${Number(color) || 0}">
-      <input type="hidden" name="modtoken" id="modtoken-hidden" value="">
-      <noscript>
-        <input class="input modtoken-input" type="password" name="modtoken" autocomplete="off" spellcheck="false" placeholder="moderator token (optional — paste from your moderator link to post with a badge)">
-      </noscript>
       <textarea id="input" name="text" rows="1" maxlength="2000" placeholder="say something\u2026" autocomplete="off" spellcheck="false" required></textarea>
       <div class="composer-bar">
         ${isLobby
@@ -351,6 +368,7 @@ export function roomPage({ onion, rooms, room, handle, color, present, members =
     bodyClass: 'page-room',
     dataRoom: room.slug,
     dataKind: kind,
+    dataModConfigured: modConfigured ? '1' : '0',
     // The refresh lives inside <noscript> in <head>: browsers with JS on
     // never schedule it (removing a <meta refresh> element via JS does not
     // reliably cancel it in Firefox/Tor Browser), so JS mode is pure
@@ -360,36 +378,91 @@ export function roomPage({ onion, rooms, room, handle, color, present, members =
   });
 }
 
-// Shown exactly once, immediately after form-based room creation. The
-// moderator token rides in the link fragment (#mod=…), so following the
-// link never sends it to the server. Bookmark it: if it is lost, moderator
-// powers for this room are lost with it (the server keeps only a hash).
-export function modLinkPage({ onion, rooms, slug, modToken }) {
-  const link = `/r/${esc(slug)}#mod=${esc(modToken)}`;
-  const body = `<main class="landing">
-  <div class="landing-inner">
-    <div class="eyebrow"><span class="eyebrow-dot"></span>room created</div>
-    <h1 class="hero-title">your room,<br><span class="accent">your keys.</span></h1>
-    <p class="lede">You are the moderator of <code>#${esc(slug)}</code>. This private link is the
-    <strong>only</strong> copy of your moderator token — it is shown once and cannot be
-    recovered. Bookmark it now, somewhere private.</p>
-    <div class="mod-link-box">
-      <a class="mod-link" id="mod-link" href="${link}">/r/${esc(slug)}#mod=${esc(modToken)}</a>
-      <button class="btn btn-primary btn-sm" id="copy-mod-link" type="button" data-copy-target="mod-link">Copy moderator link</button>
+// No-JS moderator page (/mod?room=<slug>): password login, and — for a
+// moderator session — the same controls as forms. Password handling happens
+// only in the POST body; nothing secret ever lands in a URL.
+export function modPage({ onion, rooms, room, configured, isMod, error = '', members = [] }) {
+  const slug = room.slug;
+  const errorHtml = error ? `<p class="mod-error" id="mod-error">${esc(error)}</p>` : '';
+
+  let section;
+  if (!configured) {
+    section = `<p class="mod-error">mod not configured</p>
+    <p class="lede">No moderator password is set on this instance yet. The operator can set one with <code>scripts/set-mod-password.sh</code> and restart Umbra.</p>`;
+  } else if (!isMod) {
+    section = `${errorHtml}
+    <form class="mod-page-form" method="post" action="/r/${esc(slug)}/mod/login">
+      <label class="mod-field">Password
+        <input class="input mono" id="mod-password" name="password" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+      </label>
+      <button class="btn btn-primary btn-sm" type="submit">Unlock</button>
+    </form>
+    <p class="hero-note">entering the password marks this browser session as moderator for 12 hours, in every room. your normal browsing does not need it.</p>`;
+  } else {
+    const memberRows = members.length
+      ? members.map((member) => {
+          const target = member.sid
+            ? `<input type="hidden" name="sid" value="${esc(member.sid)}">`
+            : `<input type="hidden" name="handle" value="${esc(member.handle)}">`;
+          const muteAction = member.muted ? 'unmute' : 'mute';
+          const muteLabel = member.muted ? 'Unmute' : 'Mute';
+          return `<div class="mod-row">
+            <span class="member-handle">${esc(member.handle)}</span>
+            <span class="mod-row-actions">
+              <form method="post" action="/r/${esc(slug)}/mod">${target}<input type="hidden" name="action" value="kick"><button class="btn btn-ghost btn-sm" type="submit">Kick</button></form>
+              <form method="post" action="/r/${esc(slug)}/mod">${target}<input type="hidden" name="action" value="${muteAction}"><button class="btn btn-ghost btn-sm" type="submit">${muteLabel}</button></form>
+              <form method="post" action="/r/${esc(slug)}/mod">${target}<input type="hidden" name="action" value="ban"><button class="btn btn-ghost btn-sm btn-danger" type="submit">Ban</button></form>
+            </span>
+          </div>`;
+        }).join('\n')
+      : '<p class="hero-note">no one recognized in this room yet</p>';
+
+    const messageRows = room.messages.slice(-80).map((m) => {
+      const preview = m.kind === 'enc' ? 'encrypted message' : m.kind === 'removed' ? 'message removed by moderator' : esc(m.text || '');
+      return `<div class="mod-row">
+        <span class="member-handle">${esc(m.handle)}</span>
+        <span class="mod-msg-preview">${preview}</span>
+        <form method="post" action="/r/${esc(slug)}/mod"><input type="hidden" name="action" value="delete"><input type="hidden" name="id" value="${esc(m.id)}"><button class="btn btn-ghost btn-sm" type="submit">Delete</button></form>
+      </div>`;
+    }).join('\n');
+
+    section = `${errorHtml}
+    <div class="mod-state-line">You are moderator in <code>#${esc(slug)}</code>. ${modBadgeHtml()}
+      <form method="post" action="/r/${esc(slug)}/mod/logout"><button class="btn btn-ghost btn-sm" type="submit">Leave mod</button></form>
     </div>
-    <p class="hero-note">opening it proves you hold the token without ever sending it in a URL;
-    do not share this link — anyone with it can moderate as you. the ordinary invite
-    (with no <code>#mod=</code>) is separate: use “Copy invite” inside the room.</p>
+    <form class="mod-page-form" method="post" action="/r/${esc(slug)}/mod">
+      <input type="hidden" name="action" value="notice">
+      <input class="input mono" name="text" maxlength="500" autocomplete="off" spellcheck="false" value="${esc(room.notice || '')}" placeholder="pinned notice (blank clears)">
+      <button class="btn btn-ghost btn-sm" type="submit">Set notice</button>
+    </form>
+    <div class="mod-page-actions">
+      <form method="post" action="/r/${esc(slug)}/mod"><input type="hidden" name="action" value="lock"><input type="hidden" name="locked" value="${room.locked ? 'false' : 'true'}"><button class="btn btn-ghost btn-sm" type="submit">${room.locked ? 'Unlock room' : 'Lock room'}</button></form>
+      <form method="post" action="/r/${esc(slug)}/mod"><input type="hidden" name="action" value="clear"><button class="btn btn-ghost btn-sm" type="submit">Clear messages</button></form>
+      ${room.kind === 'lobby' ? '<span class="hero-note">the lobby cannot be closed</span>' : `<form method="post" action="/r/${esc(slug)}/mod"><input type="hidden" name="action" value="close"><button class="btn btn-ghost btn-sm btn-danger" type="submit">Close room</button></form>`}
+    </div>
+    <h3 class="mod-page-heading">Members</h3>
+    ${memberRows}
+    <h3 class="mod-page-heading">Messages</h3>
+    ${messageRows || '<p class="hero-note">no messages yet</p>'}`;
+  }
+
+  const body = `<main class="landing">
+  <div class="landing-inner mod-page">
+    <div class="eyebrow"><span class="eyebrow-dot"></span>moderator</div>
+    <h1 class="hero-title">mod<span class="accent">.</span></h1>
+    <p class="lede">Room <code>#${esc(slug)}</code>. ${isMod ? 'Your session has moderator rights here and in every room.' : 'Enter the instance moderator password to moderate. There are no accounts \u2014 the password is the only credential.'}</p>
+    ${section}
     <div class="hero-actions">
-      <a class="btn btn-primary btn-lg" href="${link}">Open the room as moderator</a>
+      <a class="btn btn-ghost btn-lg" href="/r/${esc(slug)}">Back to the room</a>
     </div>
   </div>
 </main>`;
 
   return layout({
-    title: 'moderator link \u00b7 umbra',
+    title: 'moderator \u00b7 umbra',
     onion,
     rooms,
+    active: slug,
     body,
     bodyClass: 'page-landing',
   });
