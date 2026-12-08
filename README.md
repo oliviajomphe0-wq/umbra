@@ -167,8 +167,12 @@ live in `~/.umbra/tor/` on the phone. Wipe everything by deleting the `umbra` fo
   “+M away”. The client reports interaction (throttled to one flag per 15 s) and tab
   visibility piggybacked on its polls; it can never set its own state. All thresholds are
   env-configurable (`UMBRA_JOINED_MS`, `UMBRA_ACTIVE_MS`, `UMBRA_AWAY_MS`, `UMBRA_GONE_MS`,
-  `UMBRA_LEAVE_GRACE_MS`). Join/leave appear as small system lines, rate-limited to one
-  per person per 30 s, never announced for a quick reconnect inside the grace period.
+  `UMBRA_LEAVE_GRACE_MS`, `UMBRA_ABANDON_MS`). A session that is hidden/away with no real
+  interaction for 15 minutes counts as **left** even if its polls keep arriving — polling
+  alone never keeps a hidden, non-interacting tab alive. After 5 minutes hidden the client
+  stops polling entirely and resyncs on return with the same session/nickname. Join/leave
+  appear as small system lines, rate-limited to one per person per 30 s, never announced
+  for a quick reconnect inside the grace period.
 - **Transport** — plain HTTP long-polling (`GET /r/<slug>/poll` holds up to 25 s and returns
   the moment something changes). No WebSocket is used or required, so it behaves like a
   stateless HTTP chat over Tor.
@@ -454,7 +458,7 @@ thresholds (active → away → gone) with beacon leaves and resume grace, and a
 no presence flapping (5 minutes by default; set `UMBRA_IDLE_MS` to shorten it). The browser
 suite adds a delayed-CSS/JS splash test and a 360 px mobile layout check (short PUBLIC pill,
 44 px composer MOD button, beacon leave). Timings are tunable via `UMBRA_POLL_MS`,
-`UMBRA_ACTIVE_MS`, `UMBRA_GONE_MS`, `UMBRA_LEAVE_GRACE_MS`, `UMBRA_TTL_MS`,
+`UMBRA_ACTIVE_MS`, `UMBRA_GONE_MS`, `UMBRA_LEAVE_GRACE_MS`, `UMBRA_ABANDON_MS`, `UMBRA_TTL_MS`,
 `UMBRA_ROOM_IDLE_MS`, `UMBRA_MAX_ROOMS`, `UMBRA_NOJS_REFRESH_S` and `UMBRA_TEST_CLOCK`.
 
 ---
@@ -555,6 +559,9 @@ knowing which is which matters more than the marketing version.
   you start and stop interacting, and roughly when you hide the tab — though never *what*
   you type (private-room content stays ciphertext). If that bothers you, the no-JS page
   reports nothing beyond page loads and posts.
+  The trade-off is deliberate: hide the tab for 15+ minutes without interacting and you
+  are shown as having left (with one “left” line); coming back rejoins you, usually under
+  the same nickname, announced only if the 30 s notice cap allows.
 - **Polling metadata.** Long-poll request timing reveals activity to the service operator
   (and to anyone who can observe the connection): a request returning early means something
   happened in the room. This is the same class of leak as any relay, but HTTP polling makes

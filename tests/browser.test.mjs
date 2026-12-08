@@ -470,3 +470,52 @@ test('mobile width: short PUBLIC pill, MOD button in composer (44px), beacon lea
     await srv.stop();
   }
 });
+
+test('tab hidden for 5+ minutes stops polling; returning resyncs same session', { skip: engineSkip('chromium') }, async () => {
+  const srv = await startServer();
+  const browser = await playwright.chromium.launch();
+  try {
+    const context = await browser.newContext();
+    await context.addInitScript(() => {
+      window.__UMBRA_HIDDEN_STOP_MS = 1200; // compress the 5-minute rule for the test
+    });
+    const page = await context.newPage();
+    let pollRequests = 0;
+    page.on('request', (req) => {
+      if (req.url().includes('/poll')) pollRequests += 1;
+    });
+
+    await page.goto(`${srv.base}/r/lobby`, { waitUntil: 'domcontentloaded' });
+    await page.waitForFunction(
+      () => Number(document.getElementById('presence')?.textContent) >= 1,
+      null,
+      { timeout: 10_000 },
+    );
+    const nickBefore = await page.inputValue('#nick-input');
+
+    await page.evaluate(() => {
+      Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true });
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await page.waitForTimeout(2200); // past the (compressed) stop threshold
+    const stoppedAt = pollRequests;
+    await page.waitForTimeout(1800);
+    assert.equal(pollRequests, stoppedAt, 'no polls at all while hidden past the threshold');
+
+    await page.evaluate(() => {
+      Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await page.waitForFunction(
+      () => Number(document.getElementById('presence')?.textContent) >= 1 &&
+        document.getElementById('conn-text')?.textContent === 'connected',
+      null,
+      { timeout: 10_000 },
+    );
+    assert.ok(pollRequests > stoppedAt, 'polling resumes on return');
+    assert.equal(await page.inputValue('#nick-input'), nickBefore, 'same nickname after resync');
+  } finally {
+    await browser.close();
+    await srv.stop();
+  }
+});

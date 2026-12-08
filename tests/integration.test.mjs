@@ -1116,3 +1116,128 @@ test('no-JS and JS clients see the same room state', async () => {
     await srv.stop();
   }
 });
+
+// ---------------------------------------------------------------------------
+// Abandonment: hidden + no interaction for 15min counts as LEFT, promptly
+// ---------------------------------------------------------------------------
+test('hidden tab that keeps polling is marked left after ABANDON_MS', async () => {
+  const srv = await startServer({ UMBRA_TEST_CLOCK: '1', UMBRA_SWEEP_MS: '100' });
+  try {
+    const a = httpClient(srv.base, 'lobby');
+    const obs = httpClient(srv.base, 'lobby');
+    await a.page('/r/lobby');
+    await obs.page('/r/lobby');
+    assert.equal((await a.nick('abandoned-user')).data.ok, true);
+    const aPoll = (qs) => a.poll({ since: 0, v: -1, qs });
+    const stateOf = async () => {
+      const p = await obs.poll({ since: 0, v: -1 });
+      return p.data.presence.members.find((m) => m.handle === 'abandoned-user')?.state;
+    };
+
+    await aPoll('&vis=0&act=1&nick=abandoned-user');
+    assert.equal(await stateOf(), 'away');
+
+    // 9 more minutes of hidden polling: still away, not yet left.
+    await srv.advanceClock(9 * 60 * 1000);
+    await aPoll('&vis=0&nick=abandoned-user');
+    assert.equal(await stateOf(), 'away');
+
+    // Past 15 minutes without interaction: left, despite polls arriving.
+    await srv.advanceClock(6 * 60 * 1000 + 1000);
+    await aPoll('&vis=0&nick=abandoned-user');
+    assert.equal(await stateOf(), undefined, 'abandoned session is no longer listed');
+
+    // Exactly one leave announcement, however long we wait afterwards.
+    await waitFor(async () => {
+      const p = await obs.poll({ since: 0, v: -1 });
+      return p.data.messages.filter((m) => m.text === 'abandoned-user left').length === 1;
+    }, 8000, 'single leave notice');
+    await srv.advanceClock(5 * 60 * 1000);
+    const later = await obs.poll({ since: 0, v: -1 });
+    assert.equal(later.data.messages.filter((m) => m.text === 'abandoned-user left').length, 1, 'no notice storm');
+
+    // Returning later rejoins cleanly as just-joined with the same nickname.
+    const back = await aPoll('&vis=1&nick=abandoned-user');
+    assert.equal(back.data.you.handle, 'abandoned-user');
+    assert.equal(
+      back.data.presence.members.find((m) => m.handle === 'abandoned-user')?.state,
+      'joined',
+    );
+  } finally {
+    await srv.stop();
+  }
+});
+
+test('visible but untouched tab goes idle but is never removed', async () => {
+  const srv = await startServer({ UMBRA_TEST_CLOCK: '1', UMBRA_SWEEP_MS: '100' });
+  try {
+    const a = httpClient(srv.base, 'lobby');
+    const obs = httpClient(srv.base, 'lobby');
+    await a.page('/r/lobby');
+    await obs.page('/r/lobby');
+    assert.equal((await a.nick('quiet-user')).data.ok, true);
+    const stateOf = async () => {
+      const p = await obs.poll({ since: 0, v: -1 });
+      return p.data.presence.members.find((m) => m.handle === 'quiet-user')?.state;
+    };
+
+    await srv.advanceClock(31 * 1000);
+    await a.poll({ since: 0, v: -1, qs: '&vis=1&act=1' });
+    assert.equal(await stateOf(), 'active');
+
+    // 20 minutes of visible polling with zero interaction: idle throughout,
+    // still listed, never abandoned (polling alone does not expire it, and
+    // visibility protects it from the abandon rule).
+    for (let i = 0; i < 20; i += 1) {
+      await srv.advanceClock(60 * 1000);
+      await a.poll({ since: 0, v: -1, qs: '&vis=1' });
+    }
+    assert.equal(await stateOf(), 'idle');
+    const health = await srv.health();
+    assert.ok(health.sessions >= 2, 'visible idle session is retained');
+  } finally {
+    await srv.stop();
+  }
+});
+
+test('moderator diagnostics expose state, ages, visibility and reason', async () => {
+  const passwordFile = writeModPasswordFile(MOD_PASSWORD);
+  const srv = await startServer({
+    UMBRA_MOD_PASSWORD_FILE: passwordFile,
+    UMBRA_MOD_DELAY_MS: '20',
+    UMBRA_TEST_CLOCK: '1',
+    UMBRA_SWEEP_MS: '100',
+  });
+  try {
+    const mod = httpClient(srv.base, 'lobby');
+    const member = httpClient(srv.base, 'lobby');
+    await mod.page('/r/lobby');
+    await member.page('/r/lobby');
+    assert.equal((await member.nick('diag-user')).data.ok, true);
+    await member.poll({ since: 0, v: -1, qs: '&vis=0&act=1' });
+    assert.equal((await mod.loginMod(MOD_PASSWORD)).status, 200);
+
+    const poll = await mod.poll({ since: 0, v: -1 });
+    const diag = poll.data.modMembers.find((m) => m.handle === 'diag-user');
+    assert.ok(diag, 'moderator member list includes diagnostics');
+    assert.equal(diag.state, 'away');
+    assert.equal(diag.visible, false);
+    assert.equal(typeof diag.sinceInteractionSec, 'number');
+    assert.ok(diag.sinceInteractionSec >= 0);
+    assert.ok(diag.sincePollSec < 60, 'poll age is fresh');
+    assert.match(diag.reason, /hidden/i);
+
+    // Non-moderators get no diagnostics at all.
+    const plain = await member.poll({ since: 0, v: -1 });
+    assert.equal(plain.data.modMembers, undefined);
+    assert.equal(plain.data.presence.members.find((m) => m.handle === 'diag-user').reason, undefined);
+
+    // The no-JS moderator page renders the same diagnostics.
+    const page = await mod.page('/mod?room=lobby');
+    assert.ok(page.html.includes('Diagnostics'));
+    assert.ok(page.html.includes('tab hidden'));
+    assert.ok(page.html.includes('diag-user'));
+  } finally {
+    await srv.stop();
+  }
+});

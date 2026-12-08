@@ -370,6 +370,7 @@
     roomKey: null,
     savedColor: null,
     nickPending: false,
+    hiddenStopped: false,
   };
 
   let renderChain = Promise.resolve();
@@ -842,6 +843,15 @@
 
       if (state.isMod && member.handle !== state.handle) {
         const detail = state.modMembers.find((m) => m.handle === member.handle);
+        if (detail) {
+          const vis = detail.visible === false ? 'hidden' : detail.visible === true ? 'visible' : 'unknown';
+          const bits = [];
+          if (detail.reason) bits.push(detail.reason);
+          bits.push(`interaction ${detail.sinceInteractionSec ?? '?'}s ago`);
+          bits.push(`poll ${detail.sincePollSec ?? '?'}s ago`);
+          bits.push(`tab ${vis}`);
+          chip.title = bits.join(' \u00b7 ');
+        }
         const actions = [
           ['kick', 'kick', false],
           ['mute', detail && detail.muted ? 'unmute' : 'mute', false],
@@ -972,11 +982,12 @@
 
   function schedulePoll(delayMs) {
     clearTimeout(state.pollTimer);
+    if (state.hiddenStopped) return; // hidden tab: no background network at all
     state.pollTimer = setTimeout(pollOnce, delayMs);
   }
 
   async function pollOnce() {
-    if (state.closed) return;
+    if (state.closed || state.hiddenStopped) return;
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
     state.pollAbort = controller;
     // Longer than the server's 25s hold: catches a hung request.
@@ -1428,12 +1439,45 @@
     if (document.visibilityState === 'hidden') {
       // Away, not gone: report vis=0 on the next poll promptly. The beacon
       // leave is reserved for pagehide/unload.
+      if (hiddenSince == null) hiddenSince = Date.now();
       schedulePoll(0);
     } else if (document.visibilityState === 'visible') {
+      hiddenSince = null;
+      const wasStopped = state.hiddenStopped;
+      state.hiddenStopped = false;
       state.retry = 0;
+      if (wasStopped) {
+        // Resync from scratch (same session + nickname), silently.
+        state.cursor = 0;
+        state.version = -1;
+      }
       schedulePoll(0);
     }
   });
+
+  // A tab hidden for 5 minutes stops polling entirely: no background
+  // requests, no phantom presence. Returning resumes with a full resync.
+  const HIDDEN_STOP_MS =
+    Number(window.__UMBRA_HIDDEN_STOP_MS) > 0 ? Number(window.__UMBRA_HIDDEN_STOP_MS) : 5 * 60 * 1000;
+  let hiddenSince = document.visibilityState === 'hidden' ? Date.now() : null;
+  setInterval(() => {
+    if (document.visibilityState !== 'hidden') {
+      hiddenSince = null;
+      return;
+    }
+    if (hiddenSince == null) hiddenSince = Date.now();
+    if (!state.hiddenStopped && Date.now() - hiddenSince >= HIDDEN_STOP_MS) {
+      state.hiddenStopped = true;
+      try {
+        state.pollAbort?.abort();
+      } catch {
+        /* ignore */
+      }
+      clearTimeout(state.pollTimer);
+      setConn('down', 'away');
+    }
+  }, 500);
+
   } catch (err) {
     // Any synchronous startup failure becomes a visible message, never a
     // blank page.

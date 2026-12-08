@@ -60,6 +60,9 @@ const ACTIVE_MS = envInt('UMBRA_ACTIVE_MS', 2 * 60 * 1000);   // interaction win
 const AWAY_SILENCE_MS = envInt('UMBRA_AWAY_MS', 60 * 1000);   // no poll this long => away
 const GONE_MS = envInt('UMBRA_GONE_MS', 10 * 60 * 1000);
 const LEAVE_GRACE_MS = envInt('UMBRA_LEAVE_GRACE_MS', 20 * 1000);
+// Hidden/away with no real interaction for this long counts as LEFT, even if
+// polls keep arriving (a background tab must not stay "present" forever).
+const ABANDON_MS = envInt('UMBRA_ABANDON_MS', 15 * 60 * 1000);
 const ACTIVITY_THROTTLE_MS = 15 * 1000; // server-side cap on activity flips
 const NOTICE_MIN_MS = envInt('UMBRA_NOTICE_MIN_MS', 30 * 1000);
 const COOKIE_MAX_AGE = envInt('UMBRA_COOKIE_MAX_AGE', 24 * 60 * 60);
@@ -373,10 +376,20 @@ function presenceState(lastSeen, t = now()) {
 // Full five-state derivation for a session. Timestamps only: joinedAt (first
 // handle), lastSeen (any request), lastActiveAt (throttled interaction flag
 // or a send), visible (last reported tab visibility), leftAt (beacon leave).
+function isAbandoned(session, t = now()) {
+  if (session.leftAt != null) return false;
+  const interactAge = t - (session.lastActiveAt ?? session.joinedAt ?? session.lastSeen);
+  const awayLike = session.visible === false || t - session.lastSeen >= AWAY_SILENCE_MS;
+  return awayLike && interactAge >= ABANDON_MS;
+}
+
 function sessionPresenceState(session, t = now()) {
   if (session.leftAt != null) return 'gone'; // hidden now; record kept for grace
   const seenAge = t - session.lastSeen;
   if (seenAge >= GONE_MS) return 'gone';
+  // Hidden (or silent) + no real interaction for ABANDON_MS counts as left,
+  // even if polls keep refreshing lastSeen.
+  if (isAbandoned(session, t)) return 'gone';
   if (session.visible === false) return 'away';
   if (session.joinedAt != null && t - session.joinedAt < JOINED_MS) return 'joined';
   if (seenAge >= AWAY_SILENCE_MS) return 'away';
@@ -386,6 +399,18 @@ function sessionPresenceState(session, t = now()) {
   }
   const interactAge = t - (session.lastActiveAt ?? session.lastSeen);
   return interactAge < ACTIVE_MS ? 'active' : 'idle';
+}
+
+function presenceReason(session, state, t = now()) {
+  if (state === 'joined') return 'joined within the last 30s';
+  if (state === 'away') {
+    return session.visible === false ? 'tab hidden' : 'no poll for 60s+';
+  }
+  if (state === 'idle') return 'no interaction for 2m+ (still polling, tab visible)';
+  if (state === 'active') {
+    return session.hasActivitySignal ? 'interacted recently' : 'polling (no activity signal)';
+  }
+  return state;
 }
 
 // No-JS posters have no activity signal: joined briefly, then active while
@@ -415,7 +440,15 @@ function presentMembers(room, { includeSid = false } = {}) {
       state: s,
       muted: session.muted === true,
       kind: 'session',
-      ...(includeSid ? { sid: session.sid } : {}),
+      ...(includeSid
+        ? {
+            sid: session.sid,
+            sinceInteractionSec: Math.max(0, Math.round((t - (session.lastActiveAt ?? session.lastSeen)) / 1000)),
+            sincePollSec: Math.max(0, Math.round((t - session.lastSeen) / 1000)),
+            visible: session.visible,
+            reason: presenceReason(session, s, t),
+          }
+        : {}),
     });
   }
   for (const [handle, poster] of room.posters) {
@@ -430,7 +463,15 @@ function presentMembers(room, { includeSid = false } = {}) {
       state: s,
       muted: room.mutedHandles.has(handle),
       kind: 'plain',
-      ...(includeSid ? { sid: null } : {}),
+      ...(includeSid
+        ? {
+            sid: null,
+            sinceInteractionSec: Math.max(0, Math.round((t - (poster?.ts ?? t)) / 1000)),
+            sincePollSec: Math.max(0, Math.round((t - (poster?.ts ?? t)) / 1000)),
+            visible: null,
+            reason: 'no-JS poster (last post)',
+          }
+        : {}),
     });
   }
   return members;
@@ -1534,7 +1575,7 @@ setInterval(() => {
     for (const [sid, session] of [...room.sessions]) {
       const leaveExpired = session.leftAt != null && t - session.leftAt >= LEAVE_GRACE_MS;
       const silentGone = session.leftAt == null && presenceState(session.lastSeen, t) === 'gone';
-      if (leaveExpired || silentGone) {
+      if (leaveExpired || silentGone || isAbandoned(session, t)) {
         const handle = session.handle;
         room.sessions.delete(sid);
         room.handles.delete(handle);

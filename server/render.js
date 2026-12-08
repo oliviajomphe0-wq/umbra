@@ -459,6 +459,16 @@ export function modPage({ onion, rooms, room, configured, isMod, error = '', mem
         }).join('\n')
       : '<p class="hero-note">no one recognized in this room yet</p>';
 
+    const diagRows = members.length
+      ? members.map((member) => {
+          const vis = member.visible === false ? 'hidden' : member.visible === true ? 'visible' : 'unknown';
+          return `<div class="mod-row mod-diag-row">
+            <span class="member-handle">${esc(member.handle)}</span>
+            <span class="mod-msg-preview">${esc(member.state || '')} \u00b7 interaction ${esc(member.sinceInteractionSec ?? '?')}s ago \u00b7 poll ${esc(member.sincePollSec ?? '?')}s ago \u00b7 ${vis} \u00b7 ${esc(member.reason || '')}</span>
+          </div>`;
+        }).join('\n')
+      : '<p class="hero-note">no diagnostics yet</p>';
+
     const messageRows = room.messages.slice(-80).map((m) => {
       const preview = m.kind === 'enc' ? 'encrypted message' : m.kind === 'removed' ? 'message removed by moderator' : esc(m.text || '');
       return `<div class="mod-row">
@@ -484,6 +494,8 @@ export function modPage({ onion, rooms, room, configured, isMod, error = '', mem
     </div>
     <h3 class="mod-page-heading">Members</h3>
     ${memberRows}
+    <h3 class="mod-page-heading">Diagnostics</h3>
+    ${diagRows}
     <h3 class="mod-page-heading">Messages</h3>
     ${messageRows || '<p class="hero-note">no messages yet</p>'}`;
   }
