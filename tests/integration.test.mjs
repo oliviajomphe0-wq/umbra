@@ -170,6 +170,14 @@ function httpClient(base, slug) {
         body: new URLSearchParams(fields),
       });
     },
+    async leave() {
+      const res = await req(`/r/${slug}/leave`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ sid: jar.get('umbra_sid') || undefined }),
+      });
+      return { status: res.status, data: await json(res) };
+    },
     async mod(payload) {
       const res = await req(`/r/${slug}/mod`, {
         method: 'POST',
@@ -253,7 +261,8 @@ test('lobby is the default room; ids are monotonic and messages expire', async (
     const c = httpClient(srv.base, 'lobby');
     const page = await c.page('/r/lobby');
     assert.equal(page.status, 200);
-    assert.match(page.html, /id="public-pill"[^>]*>PUBLIC . not end-to-end encrypted</);
+    assert.match(page.html, /id="public-pill"[^>]*>PUBLIC/);
+    assert.ok(page.html.includes('pill-long'), 'long PUBLIC label present (shortened on narrow screens)');
     assert.ok(c.jar.get('umbra_sid'), 'session cookie is set');
     const handle = page.html.match(/name="handle" value="([^"]+)"/)[1];
 
@@ -395,7 +404,7 @@ test('mod password login: wrong rejected, right grants everywhere, forged roles 
     const member = httpClient(srv.base, 'lobby');
     const page = await member.page('/r/lobby');
     assert.ok(page.html.includes('id="mod-btn"'), 'MOD button present');
-    assert.ok(page.html.includes('>MOD</button>'), 'MOD button offered when configured');
+    assert.ok(page.html.includes('aria-label="Moderator login"'), 'MOD button offered when configured');
 
     await member.sendJson({ m: { p: 'forged role' }, role: 'moderator', mod: true, handle: 'moderator', password: MOD_PASSWORD });
     let poll = await member.poll({ since: 0, v: -1 });
@@ -425,7 +434,7 @@ test('mod password login: wrong rejected, right grants everywhere, forged roles 
     assert.equal(badged.status, 303);
     const html = (await member.page('/r/lobby')).html;
     assert.ok(html.includes('MODERATOR'));
-    assert.ok(html.includes('Leave mod'));
+    assert.ok(html.includes('MOD ON'), 'composer MOD button shows the active state');
     assert.ok(!html.includes(MOD_PASSWORD), 'password never appears in the page');
     poll = await member.poll({ since: 0, v: -1 });
     assert.equal(poll.data.you.mod, true);
@@ -876,38 +885,81 @@ test('5 clients with random failures: no lost or duplicated messages', async () 
 // ---------------------------------------------------------------------------
 // Two-hour disappearance (fake clock): nickname intact, then gone
 // ---------------------------------------------------------------------------
-test('a client gone for 2 hours returns with its nickname intact', async () => {
-  // A test-only clock endpoint lets us jump the server's clock instead of
-  // waiting: the same code paths run, with real thresholds.
+test('presence thresholds: active -> away (labelled) -> gone, with explicit leave', async () => {
+  // Fake clock + real thresholds: active <60s, away <10min, gone after 10min.
   const srv = await startServer({ UMBRA_TEST_CLOCK: '1', UMBRA_SWEEP_MS: '100' });
   try {
-    const c = httpClient(srv.base, 'lobby');
-    await c.page('/r/lobby');
-    assert.equal((await c.nick('returning-user')).data.ok, true);
-    const before = await c.poll({ since: 0, v: -1 });
-    assert.equal(before.data.you.handle, 'returning-user');
-
-    // Two hours pass with no requests from c (fake clock).
-    await srv.advanceClock(2 * 60 * 60 * 1000);
-
-    // An observer (fresh session) sees c still listed, dimmed as idle.
+    const a = httpClient(srv.base, 'lobby');
     const observer = httpClient(srv.base, 'lobby');
+    await a.page('/r/lobby');
     await observer.page('/r/lobby');
-    const seen = await observer.poll({ since: 0, v: -1 });
-    const me = seen.data.presence.members.find((m) => m.handle === 'returning-user');
-    assert.ok(me, 'still listed as present after 2h');
-    assert.equal(me.state, 'idle');
+    assert.equal((await a.nick('threshold-user')).data.ok, true);
 
-    // c returns: the nickname is intact (the poll refreshes its last-seen).
-    const back = await c.poll({ since: 0, v: -1 });
-    assert.equal(back.data.you.handle, 'returning-user', 'nickname intact after 2h');
+    let poll = await observer.poll({ since: 0, v: -1 });
+    assert.equal(poll.data.presence.n, 2, 'both active');
 
-    // Past the gone threshold the silent session is removed; the same cookie
-    // comes back as a brand-new identity.
-    await srv.advanceClock(7 * 60 * 60 * 1000);
-    await waitFor(async () => (await srv.health()).sessions === 0, 8000, 'silent sessions pruned');
-    const fresh = await c.poll({ since: 0, v: -1 });
-    assert.notEqual(fresh.data.you.handle, 'returning-user');
+    // 61 seconds of silence: a is away — counted separately, dimmed+labelled.
+    await srv.advanceClock(61 * 1000);
+    poll = await observer.poll({ since: 0, v: -1 });
+    assert.equal(poll.data.presence.n, 1, 'here = active only');
+    assert.equal(poll.data.presence.away, 1);
+    const awayMember = poll.data.presence.members.find((m) => m.handle === 'threshold-user');
+    assert.equal(awayMember.state, 'away');
+    const html = (await observer.page('/r/lobby')).html;
+    assert.ok(html.includes('away-tag'), 'away members carry a text label, not colour alone');
+    assert.ok(html.includes('>away<'));
+    assert.match(html, /id="presence-away"[^>]*>\+1 away</);
+
+    // a returns within the away window: nickname intact, active again.
+    const back = await a.poll({ since: 0, v: -1 });
+    assert.equal(back.data.you.handle, 'threshold-user');
+    assert.equal(back.data.presence.members.find((m) => m.handle === 'threshold-user').state, 'active');
+
+    // Explicit beacon leave: gone from listings immediately...
+    assert.equal((await a.leave()).status, 200);
+    poll = await observer.poll({ since: 0, v: -1 });
+    assert.ok(!poll.data.presence.members.some((m) => m.handle === 'threshold-user'), 'leave hides immediately');
+    assert.equal(poll.data.presence.n, 1);
+
+    // ...but resuming inside the grace window cancels it, nickname intact.
+    const resumed = await a.poll({ since: 0, v: -1 });
+    assert.equal(resumed.data.you.handle, 'threshold-user');
+    poll = await observer.poll({ since: 0, v: -1 });
+    assert.ok(poll.data.presence.members.some((m) => m.handle === 'threshold-user'), 'resume cancels the leave');
+
+    // Leave again, let the grace expire: the record is deleted for good.
+    await a.leave();
+    await srv.advanceClock(21 * 1000);
+    await waitFor(async () => {
+      const h = await srv.health();
+      return h.sessions === 1; // only the observer remains
+    }, 8000, 'left session pruned after grace');
+    const fresh = await a.poll({ since: 0, v: -1 });
+    assert.notEqual(fresh.data.you.handle, 'threshold-user', 'after grace the old identity is gone');
+  } finally {
+    await srv.stop();
+  }
+});
+
+test('past 10 minutes of silence a session is gone even without a leave', async () => {
+  const srv = await startServer({ UMBRA_TEST_CLOCK: '1', UMBRA_SWEEP_MS: '100' });
+  try {
+    const a = httpClient(srv.base, 'lobby');
+    const observer = httpClient(srv.base, 'lobby');
+    await a.page('/r/lobby');
+    await observer.page('/r/lobby');
+    assert.equal((await a.nick('silent-user')).data.ok, true);
+
+    await srv.advanceClock(10 * 60 * 1000 + 1000);
+    await observer.poll({ since: 0, v: -1 }); // observer touches itself at the new time
+    await waitFor(async () => {
+      const h = await srv.health();
+      return h.sessions === 1;
+    }, 8000, 'silent session pruned after 10 minutes');
+    const poll = await observer.poll({ since: 0, v: -1 });
+    assert.equal(poll.data.presence.n, 1);
+    assert.equal(poll.data.presence.away, 0, 'gone sessions are never counted');
+    assert.ok(!poll.data.presence.members.some((m) => m.handle === 'silent-user'));
   } finally {
     await srv.stop();
   }

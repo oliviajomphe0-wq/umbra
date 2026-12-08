@@ -31,8 +31,28 @@ export function modBadgeHtml() {
 
 function memberChipHtml(member) {
   const badge = member.mod ? ` ${modBadgeHtml()}` : '';
-  const idle = member.state === 'idle' ? ' is-idle' : '';
-  return `<span class="member-chip${member.mod ? ' is-mod' : ''}${idle}"><span class="avatar dot-${Number(member.color) || 0}" aria-hidden="true"></span><span class="member-handle">${esc(member.handle)}</span>${badge}</span>`;
+  const away = member.state === 'away';
+  const awayTag = away ? ' <span class="away-tag" title="away \u2014 seen in the last 10 minutes, not active now">away</span>' : '';
+  const cls = `member-chip${member.mod ? ' is-mod' : ''}${away ? ' is-away' : ''}`;
+  const title = away ? ' title="away \u2014 seen in the last 10 minutes, not active now"' : '';
+  return `<span class="${cls}"${title}><span class="avatar dot-${Number(member.color) || 0}" aria-hidden="true"></span><span class="member-handle">${esc(member.handle)}</span>${awayTag}${badge}</span>`;
+}
+
+// Critical CSS lives in <head> before the stylesheet: the page must never
+// flash unstyled markup (or a white background) while /styles.css is still
+// travelling over Tor. The external sheet stays render-blocking after it.
+const CRITICAL_CSS = `
+:root{--ground:#0b0b0f;--sidebar:#0e0e13;--surface:#12121a;--border:#1d1d26;--text:#e7e5f0;--muted:#8e8ca0;--accent:#a78bfa;--sans:system-ui,-apple-system,'Segoe UI',sans-serif;--mono:ui-monospace,'SFMono-Regular',Menlo,monospace}
+html{background:#0b0b0f;color-scheme:dark}
+body{margin:0;background:#0b0b0f;color:#e7e5f0;font-family:var(--sans)}
+[hidden]{display:none!important}
+dialog:not([open]){display:none}
+.splash{position:fixed;inset:0;z-index:999;background:#0b0b0f;color:#8e8ca0;display:flex;align-items:center;justify-content:center;gap:10px;font-family:var(--mono);font-size:12px;letter-spacing:.08em}
+.splash-dot{width:7px;height:7px;border-radius:50%;background:#a78bfa}
+`;
+
+export function shieldSvg() {
+  return '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path fill="currentColor" d="M12 2.5 20 5.8v6.1c0 4.8-3.2 8.1-8 9.6-4.8-1.5-8-4.8-8-9.6V5.8L12 2.5z"/></svg>';
 }
 
 export function markSvg() {
@@ -111,10 +131,13 @@ export function layout({
 <meta name="referrer" content="no-referrer">
 <title>${esc(title)}</title>
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<style>${CRITICAL_CSS}</style>
 <link rel="stylesheet" href="/styles.css">
+<noscript><style>#splash{display:none!important}</style></noscript>
 ${head}
 </head>
 <body class="${esc(bodyClass)}" data-room="${esc(dataRoom)}" data-kind="${esc(dataKind)}" data-mod-configured="${esc(dataModConfigured)}">
+<div class="splash" id="splash" role="status"><span class="splash-dot" aria-hidden="true"></span><span>connecting\u2026</span></div>
 <button class="menu-btn" id="menu-btn" type="button" aria-label="Toggle sidebar" aria-controls="sidebar" aria-expanded="false">
   <span></span><span></span>
 </button>
@@ -217,7 +240,7 @@ function messageHtml(m, isLobby = false) {
 </article>`;
 }
 
-export function roomPage({ onion, rooms, room, handle, color, present, members = [], notice = '', locked = false, kind = 'private', refreshSeconds = 20, isMod = false, modConfigured = false }) {
+export function roomPage({ onion, rooms, room, handle, color, present, away = 0, members = [], notice = '', locked = false, kind = 'private', refreshSeconds = 20, isMod = false, modConfigured = false }) {
   const isLobby = kind === 'lobby';
   const recent = room.messages.slice(-80);
   // Persistent UNENCRYPTED marker in the header.
@@ -229,7 +252,7 @@ export function roomPage({ onion, rooms, room, handle, color, present, members =
   // Lobby: one clear PUBLIC label in the header (no per-message tags).
   // Private: the UNENCRYPTED warning pill for plaintext/no-JS contexts.
   const plainPill = isLobby
-    ? '<span class="pill pill-warn" id="public-pill" title="Everyone on this onion service can read these messages">PUBLIC \u00b7 not end-to-end encrypted</span>'
+    ? '<span class="pill pill-warn" id="public-pill" title="Everyone on this onion service can read these messages">PUBLIC \u00b7 <span class="pill-long">not end-to-end encrypted</span><span class="pill-short">unencrypted</span></span>'
     : `<span class="pill pill-warn" id="unencrypted-pill" title="Messages here are visible to the server"${hasEncrypted ? ' hidden' : ''}>UNENCRYPTED</span>`;
   const lockedPill = locked
     ? '<span class="pill pill-locked" id="locked-pill" title="Only the moderator can post">LOCKED</span>'
@@ -249,7 +272,8 @@ export function roomPage({ onion, rooms, room, handle, color, present, members =
     <div class="room-id">
       <span class="room-hash">#</span>
       <h1 class="room-title">${esc(room.slug)}</h1>
-      <span class="pill live"><span class="pill-dot"></span><span id="presence">${present}</span>&nbsp;present</span>
+      <span class="pill live"><span class="pill-dot"></span><span id="presence">${present}</span>&nbsp;here</span>
+      <span class="pill away-count" id="presence-away"${away > 0 ? '' : ' hidden'}>+${away} away</span>
       ${plainPill}
       ${lockedPill}
       <span id="mod-badge-slot"${isMod ? '' : ' hidden'}>${modBadgeHtml()}</span>
@@ -257,13 +281,7 @@ export function roomPage({ onion, rooms, room, handle, color, present, members =
     </div>
     <div class="room-actions">
       <span class="conn" id="conn"><span class="conn-dot"></span><span id="conn-text">connecting</span></span>
-      ${isMod
-        ? '<button class="btn btn-ghost btn-sm" id="mod-btn" type="button">Leave mod</button>'
-        : modConfigured
-          ? '<button class="btn btn-ghost btn-sm" id="mod-btn" type="button">MOD</button>'
-          : '<button class="btn btn-ghost btn-sm" id="mod-btn" type="button" disabled>mod not configured</button>'}
-      <noscript><a class="btn btn-ghost btn-sm" href="/mod?room=${esc(room.slug)}">MOD</a></noscript>
-      ${isLobby ? '' : '<button class="btn btn-ghost btn-sm" id="copy-invite" type="button">Copy invite</button>'}
+      ${isLobby ? '' : '<button class="btn btn-ghost btn-sm" id="copy-invite" type="button"><span class="copy-long">Copy invite</span><span class="copy-short">Invite</span></button>'}
     </div>
   </header>
 
@@ -288,6 +306,7 @@ export function roomPage({ onion, rooms, room, handle, color, present, members =
   <div class="members" id="members-bar">
     <span class="members-label">Present</span>
     <span class="members-list" id="members">${membersHtml}</span>
+    <span class="members-legend" title="Bright names are active now. Dimmed names tagged \u2018away\u2019 were seen within the last 10 minutes.">bright = active \u00b7 dimmed = away</span>
   </div>
 
   ${isLobby ? `<div class="nick-gate" id="nick-gate" hidden>
@@ -351,6 +370,12 @@ export function roomPage({ onion, rooms, room, handle, color, present, members =
           : `<span class="you" id="you"><span class="avatar dot-${Number(color) || 0}" aria-hidden="true"></span><span id="you-handle">${esc(handle)}</span></span>`}
         <span class="composer-right">
           <span class="charcount" id="charcount">0 / 2000</span>
+          ${isMod
+            ? `<button class="mod-btn is-on" id="mod-btn" type="button" aria-label="Leave moderator mode">${shieldSvg()}<span class="mod-btn-label">MOD ON</span></button>`
+            : modConfigured
+              ? `<button class="mod-btn" id="mod-btn" type="button" aria-label="Moderator login">${shieldSvg()}<span class="mod-btn-label">MOD</span></button>`
+              : `<button class="mod-btn" id="mod-btn" type="button" aria-label="Moderator login not configured" disabled>${shieldSvg()}<span class="mod-btn-label">mod not configured</span></button>`}
+          <noscript><a class="mod-btn mod-btn-link" href="/mod?room=${esc(room.slug)}" aria-label="Moderator login">${shieldSvg()}<span>MOD</span></a></noscript>
           <button class="btn btn-primary btn-sm" id="send" type="submit">Send</button>
         </span>
       </div>

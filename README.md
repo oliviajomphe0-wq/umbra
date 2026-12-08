@@ -159,9 +159,11 @@ live in `~/.umbra/tor/` on the phone. Wipe everything by deleting the `umbra` fo
 - **Identity** — no accounts. A random session token (HttpOnly `SameSite=Strict` cookie scoped
   to the room path, `sessionStorage` sid as fallback) owns your nickname, color, moderator
   state, mute and ban. Nothing is tied to a connection, so dropped requests change nothing.
-- **Presence** — last-seen timestamps, refreshed by any poll or send: **active** (< 90 s),
-  **idle** (< 6 h, shown dimmed), then **gone** (removed after 6 h, configurable). The header
-  "N present" counts active + idle. There are no join/leave broadcasts.
+- **Presence** — last-seen timestamps, refreshed by any poll or send: **active** (< 60 s),
+  **away** (< 10 min, shown dimmed with an “away” label), then **gone** (removed after
+  10 min; all thresholds env-configurable). The header shows “N here” (active only) plus
+  “+M away” when anyone is away. Leaving the page sends a beacon (`POST /r/<slug>/leave`)
+  that hides the session immediately, with a 20 s resume grace.
 - **Transport** — plain HTTP long-polling (`GET /r/<slug>/poll` holds up to 25 s and returns
   the moment something changes). No WebSocket is used or required, so it behaves like a
   stateless HTTP chat over Tor.
@@ -189,10 +191,11 @@ generate `./mod-password-hash` on the host the same way (`UMBRA_MOD_PASSWORD_FIL
 and Compose mounts it read-only. Changing the file revokes every live moderator session
 immediately; removing it disables MOD login.
 
-In every room header there is a **MOD** button (disabled as “mod not configured” when no hash
-file exists). Tapping it opens a small password dialog. On success your session gets the
-**MODERATOR** badge, the toolbar and per-message controls, and the button becomes **Leave
-mod** — tapping it drops moderator rights for this session. Rights last 12 hours, apply in
+In the composer's bottom row (between the character counter and Send) there is a ghost
+**MOD** button with a shield icon (disabled as “mod not configured” when no hash file exists;
+on the no-JS page it links to `/mod`). Tapping it opens a small password dialog. On success
+your session gets the **MODERATOR** badge, the toolbar and per-message controls, and the
+button turns into a filled **MOD ON** — tapping it leaves mod and drops the rights. Rights last 12 hours, apply in
 every room on this instance, and end on server restart; in private rooms a moderator still
 sees only ciphertext. A wrong password shows only “wrong password”.
 
@@ -277,12 +280,13 @@ never in a URL.
 | Health endpoint isolation | `/health` runs on loopback port 3001 inside the `app` container only; Tor forwards just `80 -> app:3000`, so health is unreachable via the onion service (and `/health` on the public port returns 404) |
 | Session cookie only | Session identity is a random HttpOnly `SameSite=Strict` cookie (`umbra_sid`, `Path=/`; a `sessionStorage` sid is the fallback when cookies are blocked). Moderator rights are a server-side flag on that session after password login — there is no moderator cookie or token. No content is ever stored client-side beyond the URL fragment and tab-scoped `sessionStorage` |
 | No analytics / CDNs / external requests | Inter and JetBrains Mono are self-hosted woff2; all CSS/JS is local |
+| No flash of unstyled content | Critical CSS is inlined in `<head>` (dark ground + splash) before the render-blocking stylesheet, a “connecting…” splash covers the viewport until the first poll succeeds (hidden instantly with JS off), and every initially-hidden element carries `hidden`. CSP allows inline *styles* only (`style-src 'self' 'unsafe-inline'`); scripts remain `'self'`-only |
 | Strict headers | CSP `default-src 'self'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'`, `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`, `Permissions-Policy`, COOP, `X-Frame-Options: DENY` |
 | XSS | Rendered text uses `textContent` only, never `innerHTML`; server templates escape every interpolation |
 | Rate limiting | Token bucket per session: 3 msg/s sustained, burst 6; max 2,000 chars per message; sends are idempotent per client id |
 | Capacity limits | 500 messages per room, 200 rooms (further creation gets 503), rooms idle >24h evicted, 60 new rooms per minute, long-poll waiters capped |
 | Moderation without accounts | Instance password login: `POST /mod/login` verifies a scrypt hash file (`UMBRA_MOD_PASSWORD_FILE`, default `~/.umbra/mod-password-hash`) with `timingSafeEqual`, a constant ~1 s delay on every attempt, and a global 5-fails/10-min lockout with exponential backoff (1 min → 1 h). Success flags the session token for 12 h (all rooms); Leave mod, expiry, restart, or a password change revoke it. The server stamps the MODERATOR badge itself; client-supplied roles are ignored and `moderator` is a reserved handle |
-| Presence without connections | Last-seen per session token: active < 90 s, idle < 6 h (dimmed), gone after 6 h (configurable). Count = active + idle; no join/leave broadcasts to flap |
+| Presence without connections | Last-seen per session token: active < 60 s, away < 10 min (dimmed + text label), gone after 10 min (`UMBRA_ACTIVE_MS` / `UMBRA_GONE_MS`). Header counts active as “N here” plus “+M away”. Explicit `sendBeacon` leave on pagehide/hidden (20 s resume grace, `UMBRA_LEAVE_GRACE_MS`) so the counter drops when people actually leave |
 | Stateless transport | HTTP long-polling only (`UMBRA_POLL_MS`, 25 s hold): a dropped or failed request changes nothing; clients retry with jittered backoff; message ids are monotonic per room so nothing is lost or duplicated |
 
 ---
@@ -423,7 +427,7 @@ npm test            # integration tests over real HTTP: health isolation, TTL ex
                     # rate limiting + idempotent sends, fragment-key isolation, room caps,
                     # moderator auth/forgery/privileges, nickname ownership, dropped
                     # requests, 5 clients with random failures (no lost/duplicated
-                    # messages), fake-clock 2h disappearance, idle stability
+                    # messages), fake-clock presence thresholds + beacon leave, idle stability
 npm run test:backup # age backup/restore round-trip with a stubbed docker
                     # (needs: age, util-linux `script`)
 npm run test:modpass # set-mod-password.sh under a pty (silent reads, 0600 scrypt file)
@@ -440,11 +444,13 @@ npm run test:browser # headless Firefox + Chromium: lobby renders and joins pres
 ```
 
 The suite also covers transport stability: dropped/aborted long-polls under Tor-like latency,
-five clients with random failures never losing or duplicating messages, a fake-clock 2-hour
-disappearance returning with the same nickname, and an idle run with no presence flapping
-(5 minutes by default; set `UMBRA_IDLE_MS` to shorten it). Timings are tunable via
-`UMBRA_POLL_MS`, `UMBRA_ACTIVE_MS`, `UMBRA_GONE_MS`, `UMBRA_TTL_MS`, `UMBRA_ROOM_IDLE_MS`,
-`UMBRA_MAX_ROOMS`, `UMBRA_NOJS_REFRESH_S` and `UMBRA_TEST_CLOCK`.
+five clients with random failures never losing or duplicating messages, fake-clock presence
+thresholds (active → away → gone) with beacon leaves and resume grace, and an idle run with
+no presence flapping (5 minutes by default; set `UMBRA_IDLE_MS` to shorten it). The browser
+suite adds a delayed-CSS/JS splash test and a 360 px mobile layout check (short PUBLIC pill,
+44 px composer MOD button, beacon leave). Timings are tunable via `UMBRA_POLL_MS`,
+`UMBRA_ACTIVE_MS`, `UMBRA_GONE_MS`, `UMBRA_LEAVE_GRACE_MS`, `UMBRA_TTL_MS`,
+`UMBRA_ROOM_IDLE_MS`, `UMBRA_MAX_ROOMS`, `UMBRA_NOJS_REFRESH_S` and `UMBRA_TEST_CLOCK`.
 
 ---
 

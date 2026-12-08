@@ -23,6 +23,7 @@
   }
 
   function showFatal(value) {
+    document.getElementById('splash')?.remove();
     const reason = shortReason(value);
     try {
       const mount =
@@ -504,14 +505,19 @@
   function updateModButton() {
     const btn = $('mod-btn');
     if (!btn) return;
+    const label = btn.querySelector('.mod-btn-label');
+    btn.classList.toggle('is-on', state.isMod === true);
     if (state.isMod) {
-      btn.textContent = 'Leave mod';
+      if (label) label.textContent = 'MOD ON';
+      btn.setAttribute('aria-label', 'Leave moderator mode');
       btn.disabled = false;
     } else if (!state.modConfigured) {
-      btn.textContent = 'mod not configured';
+      if (label) label.textContent = 'mod not configured';
+      btn.setAttribute('aria-label', 'Moderator login not configured');
       btn.disabled = true;
     } else {
-      btn.textContent = 'MOD';
+      if (label) label.textContent = 'MOD';
+      btn.setAttribute('aria-label', 'Moderator login');
       btn.disabled = false;
     }
   }
@@ -760,8 +766,14 @@
   }
 
   // --- presence / identity -------------------------------------------------
-  function setPresence(n) {
-    if (presenceEl && Number.isFinite(Number(n))) presenceEl.textContent = String(Number(n));
+  function setPresence(here, away) {
+    if (presenceEl && Number.isFinite(Number(here))) presenceEl.textContent = String(Number(here));
+    const awayEl = $('presence-away');
+    if (awayEl) {
+      const n = Number(away) || 0;
+      awayEl.hidden = n <= 0;
+      awayEl.textContent = `+${n} away`;
+    }
   }
 
   function setHandle(handle, color) {
@@ -789,7 +801,9 @@
 
     for (const member of state.members) {
       const chip = document.createElement('span');
-      chip.className = `${member.mod ? 'member-chip is-mod' : 'member-chip'}${member.state === 'idle' ? ' is-idle' : ''}`;
+      const isAway = member.state === 'away';
+      chip.className = `${member.mod ? 'member-chip is-mod' : 'member-chip'}${isAway ? ' is-away' : ''}`;
+      if (isAway) chip.title = 'away \u2014 seen in the last 10 minutes, not active now';
 
       const dot = document.createElement('span');
       dot.className = `avatar dot-${Number(member.color) || 0}`;
@@ -800,6 +814,13 @@
       name.textContent = String(member.handle || 'unknown');
 
       chip.append(dot, name);
+      if (isAway) {
+        const tag = document.createElement('span');
+        tag.className = 'away-tag';
+        tag.title = 'away \u2014 seen in the last 10 minutes, not active now';
+        tag.textContent = 'away';
+        chip.append(tag);
+      }
       if (member.mod) chip.append(createModBadge());
 
       if (state.isMod && member.handle !== state.handle) {
@@ -946,6 +967,7 @@
       if (!res.ok) throw new Error(`poll ${res.status}`);
       const data = await res.json();
       applyPoll(data);
+      document.getElementById('splash')?.remove();
       state.retry = 0;
       setConn('live', 'connected');
       schedulePoll(0); // long-poll returned: go again immediately
@@ -1000,7 +1022,16 @@
     }
 
     if (data.presence && typeof data.presence === 'object') {
-      setPresence(data.presence.n);
+      const membersHere = Array.isArray(data.presence.members)
+        ? data.presence.members.filter((m) => m.state !== 'away').length
+        : data.presence.n;
+      const membersAway = Array.isArray(data.presence.members)
+        ? data.presence.members.filter((m) => m.state === 'away').length
+        : data.presence.away;
+      setPresence(
+        Number.isFinite(Number(data.presence.here)) ? data.presence.here : membersHere,
+        Number.isFinite(Number(data.presence.away)) ? data.presence.away : membersAway,
+      );
       if (Array.isArray(data.presence.members)) {
         state.members = data.presence.members;
         renderMembers();
@@ -1336,8 +1367,28 @@
     schedulePoll(0);
   });
 
+  // Explicit leave: beacon on hide/unload so presence drops immediately.
+  // Resuming within the server grace (20s) cancels it via the next poll.
+  function sendLeaveBeacon() {
+    if (state.closed || !state.sid) return;
+    try {
+      const body = new Blob([JSON.stringify({ sid: state.sid })], { type: 'application/json' });
+      navigator.sendBeacon(`/r/${slug}/leave`, body);
+    } catch {
+      try {
+        navigator.sendBeacon(`/r/${slug}/leave?sid=${encodeURIComponent(state.sid)}`);
+      } catch {
+        /* beacon unsupported: last-seen thresholds still apply */
+      }
+    }
+  }
+
+  window.addEventListener('pagehide', sendLeaveBeacon);
+
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible') {
+    if (document.visibilityState === 'hidden') {
+      sendLeaveBeacon();
+    } else if (document.visibilityState === 'visible') {
       state.retry = 0;
       schedulePoll(0);
     }

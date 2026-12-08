@@ -51,9 +51,11 @@ const POLL_MS = envInt('UMBRA_POLL_MS', 25 * 1000);        // max hold per poll
 const POLL_RETRY_MS = 1000;                                // client base backoff
 const NOJS_REFRESH_S = envInt('UMBRA_NOJS_REFRESH_S', 20); // meta refresh interval
 
-// Presence is last-seen based: active < 90s, idle < 6h, then gone.
-const ACTIVE_MS = envInt('UMBRA_ACTIVE_MS', 90 * 1000);
-const GONE_MS = envInt('UMBRA_GONE_MS', 6 * 60 * 60 * 1000);
+// Presence is last-seen based: active < 60s, away < 10min, then gone.
+// An explicit beacon leave hides a session immediately (20s to resume).
+const ACTIVE_MS = envInt('UMBRA_ACTIVE_MS', 60 * 1000);
+const GONE_MS = envInt('UMBRA_GONE_MS', 10 * 60 * 1000);
+const LEAVE_GRACE_MS = envInt('UMBRA_LEAVE_GRACE_MS', 20 * 1000);
 const COOKIE_MAX_AGE = envInt('UMBRA_COOKIE_MAX_AGE', 24 * 60 * 60);
 
 const SLUG_RE = /^[a-z0-9]{12}$/;
@@ -357,8 +359,15 @@ function sanitizePlain(input) {
 function presenceState(lastSeen, t = now()) {
   const age = t - lastSeen;
   if (age < ACTIVE_MS) return 'active';
-  if (age < GONE_MS) return 'idle';
+  if (age < GONE_MS) return 'away';
   return 'gone';
+}
+
+// A session that beacon-left is gone from listings right away, but the record
+// survives for LEAVE_GRACE_MS so a quick resume cancels the leave.
+function sessionPresenceState(session, t = now()) {
+  if (session.leftAt != null && t - session.leftAt < LEAVE_GRACE_MS) return 'gone';
+  return presenceState(session.lastSeen, t);
 }
 
 // Every unique member with its presence state. Sessions are keyed by session
@@ -368,7 +377,7 @@ function presentMembers(room, { includeSid = false } = {}) {
   const members = [];
   const seen = new Set();
   for (const session of room.sessions.values()) {
-    const s = presenceState(session.lastSeen, t);
+    const s = sessionPresenceState(session, t);
     if (s === 'gone' || !session.handle || seen.has(session.handle)) continue;
     seen.add(session.handle);
     members.push({
@@ -402,9 +411,19 @@ function presentMembers(room, { includeSid = false } = {}) {
   return members;
 }
 
+function presenceCounts(room) {
+  let here = 0;
+  let away = 0;
+  for (const member of presentMembers(room)) {
+    if (member.state === 'away') away += 1;
+    else here += 1;
+  }
+  return { here, away };
+}
+
 function presenceOf(room) {
-  // Present = active + idle (gone is excluded).
-  return presentMembers(room).length;
+  // Header count = active ("here") only. Away is reported separately.
+  return presenceCounts(room).here;
 }
 
 function publicMembers(room) {
@@ -476,7 +495,7 @@ await app.register(formbody);
 app.addHook('onSend', async (_req, reply, payload) => {
   reply.header(
     'Content-Security-Policy',
-    "default-src 'self'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'",
+    "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'",
   );
   reply.header('Referrer-Policy', 'no-referrer');
   reply.header('X-Content-Type-Options', 'nosniff');
@@ -555,13 +574,18 @@ function ensureSession(req, reply, room, { touch = true, bodyToken = '' } = {}) 
       modExpiresAt: null,
       muted: false,
       lastSeen: now(),
+      leftAt: null,
       tokens: RATE_BURST,
       lastRefill: now(),
     };
     room.sessions.set(token, session);
   }
   syncModGrant(session);
-  if (touch) session.lastSeen = now();
+  if (touch) {
+    // A real request resumes a beacon-left session (grace cancelled).
+    session.leftAt = null;
+    session.lastSeen = now();
+  }
   if (minted) reply.header('set-cookie', cookieHeader(room, token));
   return { session, token, minted };
 }
@@ -659,7 +683,10 @@ function buildPoll(room, sinceRaw, session, sinceVersion) {
     messages: messages.slice(-200),
     removed,
     cleared: room.clearCount,
-    presence: { n: presenceOf(room), members: publicMembers(room) },
+    presence: (() => {
+      const counts = presenceCounts(room);
+      return { n: counts.here, here: counts.here, away: counts.away, members: publicMembers(room) };
+    })(),
     you: {
       handle: session.handle,
       color: session.color,
@@ -724,13 +751,15 @@ app.get('/r/:slug', async (req, reply) => {
   const color = sessionColor(session, queryColor);
 
   reply.type('text/html; charset=utf-8');
+  const counts = presenceCounts(room);
   return roomPage({
     onion,
     rooms: roomSummaries(),
     room,
     handle,
     color,
-    present: presenceOf(room),
+    present: counts.here,
+    away: counts.away,
     members: publicMembers(room),
     notice: room.notice,
     locked: room.locked === true,
@@ -860,6 +889,30 @@ app.get('/r/:slug/poll', async (req, reply) => {
     reply.raw.on('close', onAbort);
     room.waiters.add(waiter);
   });
+});
+
+// ---------------------------------------------------------------------------
+// Explicit leave (navigator.sendBeacon on pagehide / tab hidden). The session
+// disappears from listings immediately; resuming within LEAVE_GRACE_MS (any
+// poll/send/page touching the session) cancels the leave. The record itself
+// is deleted by the sweeper once the grace expires.
+// ---------------------------------------------------------------------------
+app.post('/r/:slug/leave', async (req, reply) => {
+  const room = validSlug(req.params.slug) ? rooms.get(req.params.slug) : null;
+  if (!room) return reply.code(404).send({ ok: false, error: 'no room' });
+
+  const resolved = ensureSession(req, reply, room, {
+    touch: false,
+    bodyToken: formField(req.body?.sid),
+  });
+  if (resolved.banned) return reply.code(204).send();
+  const session = resolved.session;
+  if (resolved.minted || !session) return reply.code(204).send();
+
+  session.leftAt = now();
+  session.lastSeen = session.leftAt;
+  bumpState(room);
+  return reply.send({ ok: true });
 });
 
 // ---------------------------------------------------------------------------
@@ -1372,7 +1425,8 @@ setInterval(() => {
     // kept in bannedSids regardless.
     let presenceChanged = false;
     for (const [sid, session] of room.sessions) {
-      if (presenceState(session.lastSeen, t) === 'gone') {
+      const leaveExpired = session.leftAt != null && t - session.leftAt >= LEAVE_GRACE_MS;
+      if (leaveExpired || presenceState(session.lastSeen, t) === 'gone') {
         room.sessions.delete(sid);
         room.handles.delete(session.handle);
         presenceChanged = true;

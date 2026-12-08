@@ -321,7 +321,7 @@ test('MOD dialog: wrong password, right password, Leave mod (lobby + private)', 
     await page.fill('#mod-password', password);
     await page.click('#mod-unlock');
     await page.waitForFunction(
-      () => document.getElementById('mod-btn')?.textContent.trim() === 'Leave mod' &&
+      () => document.getElementById('mod-btn')?.textContent.trim() === 'MOD ON' &&
         document.getElementById('mod-tools')?.hidden === false,
     );
 
@@ -340,7 +340,7 @@ test('MOD dialog: wrong password, right password, Leave mod (lobby + private)', 
     assert.equal(created.status, 201);
     await page.goto(`${srv.base}/r/${slug}`, { waitUntil: 'domcontentloaded' });
     await page.waitForFunction(
-      () => document.getElementById('mod-btn')?.textContent.trim() === 'Leave mod',
+      () => document.getElementById('mod-btn')?.textContent.trim() === 'MOD ON',
       null,
       { timeout: 10_000 },
     );
@@ -351,6 +351,117 @@ test('MOD dialog: wrong password, right password, Leave mod (lobby + private)', 
       () => document.getElementById('mod-btn')?.textContent.trim() === 'MOD' &&
         document.getElementById('mod-tools')?.hidden === true &&
         document.getElementById('mod-badge-slot')?.hidden === true,
+      null,
+      { timeout: 10_000 },
+    );
+  } finally {
+    await browser.close();
+    await srv.stop();
+  }
+});
+
+test('delayed CSS/JS shows only the connecting splash (no FOUC)', { skip: engineSkip('chromium') }, async () => {
+  const srv = await startServer();
+  const browser = await playwright.chromium.launch();
+  try {
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    const delay = (ms) => new Promise((r) => setTimeout(r, ms));
+    await context.route('**/styles.css', async (route) => { await delay(3000); await route.continue(); });
+    await context.route('**/app.js', async (route) => { await delay(3000); await route.continue(); });
+
+    await page.goto(`${srv.base}/r/lobby`, { waitUntil: 'commit' });
+    await page.waitForSelector('#splash', { state: 'visible', timeout: 10_000 });
+
+    const during = await page.evaluate(() => {
+      const splash = document.getElementById('splash');
+      const rect = splash.getBoundingClientRect();
+      const center = document.elementFromPoint(window.innerWidth / 2, window.innerHeight / 2);
+      return {
+        splashText: splash.textContent.trim(),
+        covers: rect.width >= window.innerWidth * 0.95 && rect.height >= window.innerHeight * 0.95,
+        centerIsSplash: !!center?.closest('#splash'),
+        bodyBg: getComputedStyle(document.body).backgroundColor,
+        hiddenDialog: document.getElementById('mod-dialog')?.checkVisibility() === false,
+      };
+    });
+    assert.equal(during.splashText, 'connecting\u2026');
+    assert.equal(during.covers, true, 'splash covers the viewport while assets load');
+    assert.equal(during.centerIsSplash, true, 'nothing stray is visible/paintable above the splash');
+    assert.equal(during.bodyBg, 'rgb(11, 11, 15)', 'critical CSS paints the dark ground immediately');
+    assert.equal(during.hiddenDialog, true, 'closed dialog is not visible unstyled');
+
+    // Once assets arrive the app takes over and the splash goes away.
+    await page.waitForSelector('#splash', { state: 'detached', timeout: 15_000 });
+    await page.waitForSelector('#public-pill', { state: 'visible', timeout: 15_000 });
+    assert.equal(await page.locator('#splash').count(), 0, 'splash removed once ready');
+  } finally {
+    await browser.close();
+    await srv.stop();
+  }
+});
+
+test('mobile width: short PUBLIC pill, MOD button in composer (44px), beacon leave', { skip: engineSkip('chromium') }, async () => {
+  const password = 'browser-mod-password-42';
+  const srv = await startServer({
+    UMBRA_MOD_PASSWORD_FILE: writeModPasswordFile(password),
+    UMBRA_MOD_DELAY_MS: '25',
+  });
+  const browser = await playwright.chromium.launch();
+  try {
+    const context = await browser.newContext({ viewport: { width: 360, height: 640 } });
+    const page = await context.newPage();
+    await page.goto(`${srv.base}/r/lobby`, { waitUntil: 'domcontentloaded' });
+    await page.waitForSelector('#mod-btn', { state: 'visible', timeout: 10_000 });
+
+    const layout = await page.evaluate(() => {
+      const head = document.querySelector('.room-head');
+      const pill = document.getElementById('public-pill');
+      const long = pill?.querySelector('.pill-long');
+      const short = pill?.querySelector('.pill-short');
+      const modBtn = document.getElementById('mod-btn');
+      const count = document.getElementById('charcount');
+      const send = document.getElementById('send');
+      const r = (el) => (el ? el.getBoundingClientRect() : null);
+      const modRect = r(modBtn);
+      return {
+        headOverflow: head.scrollWidth > head.clientWidth + 1,
+        pillText: pill?.innerText.trim().replace(/\s+/g, ' '),
+        longVisible: long ? getComputedStyle(long).display !== 'none' : null,
+        shortVisible: short ? getComputedStyle(short).display !== 'none' : null,
+        modInHeader: !!document.querySelector('.room-head #mod-btn'),
+        modInComposer: !!document.querySelector('.composer #mod-btn'),
+        modHeight: modRect?.height,
+        modBetween: modRect && r(count) && r(send)
+          ? modRect.left >= r(count).right - 1 && modRect.right <= r(send).left + 1
+          : false,
+      };
+    });
+    assert.equal(layout.headOverflow, false, 'header must not overflow at 360px');
+    assert.equal(layout.pillText, 'PUBLIC \u00b7 unencrypted');
+    assert.equal(layout.longVisible, false);
+    assert.equal(layout.shortVisible, true);
+    assert.equal(layout.modInHeader, false, 'MOD no longer lives in the header');
+    assert.equal(layout.modInComposer, true);
+    assert.ok(layout.modHeight >= 44, `MOD button is a 44px touch target (got ${layout.modHeight})`);
+    assert.equal(layout.modBetween, true, 'MOD sits between the counter and Send');
+
+    // Beacon leave: hiding the tab drops this user from a second client's view.
+    const observer = await browser.newContext({ viewport: { width: 360, height: 640 } });
+    const observerPage = await observer.newPage();
+    await observerPage.goto(`${srv.base}/r/lobby`, { waitUntil: 'domcontentloaded' });
+    await page.waitForFunction(
+      () => Number(document.getElementById('presence')?.textContent) >= 2,
+      null,
+      { timeout: 10_000 },
+    );
+
+    await page.evaluate(() => {
+      Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true });
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await observerPage.waitForFunction(
+      () => Number(document.getElementById('presence')?.textContent) === 1,
       null,
       { timeout: 10_000 },
     );
