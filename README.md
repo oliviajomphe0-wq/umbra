@@ -436,6 +436,13 @@ npm run test:backup # age backup/restore round-trip with a stubbed docker
 The integration tests spawn the real server on ephemeral ports, so they exercise the actual
 HTTP/WebSocket paths rather than reimplementations of them.
 
+```bash
+npm run test:browser # headless Firefox + Chromium: lobby renders and joins presence with
+                     # storage blocked and crypto.subtle removed, the visible-error safety
+                     # net, and the no-JavaScript path
+                     # (needs once: npm i -D playwright && npx playwright install firefox chromium)
+```
+
 ---
 
 ## Threat model

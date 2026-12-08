@@ -418,14 +418,18 @@ export function notFoundPage({ onion, rooms }) {
   });
 }
 
-export function errorPage({ onion, rooms, status }) {
+export function errorPage({ onion, rooms, status, message = '' }) {
+  const lede = message
+    ? esc(message)
+    : 'The request could not be completed. Nothing was logged, because nothing is ever logged.';
   const body = `<main class="landing">
   <div class="landing-inner">
     <div class="eyebrow"><span class="eyebrow-dot"></span>${esc(status)}</div>
     <h1 class="hero-title">something<br><span class="accent">flickered.</span></h1>
-    <p class="lede">The request could not be completed. Nothing was logged, because nothing is ever logged.</p>
+    <p class="lede">${lede}</p>
     <div class="hero-actions">
-      <a class="btn btn-ghost btn-lg" href="/">Back home</a>
+      <a class="btn btn-ghost btn-lg" href="/r/lobby">Back to the lobby</a>
+      <a class="btn btn-ghost btn-lg" href="/">Home</a>
     </div>
   </div>
 </main>`;

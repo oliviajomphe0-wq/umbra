@@ -222,10 +222,10 @@ async function collectUntilClose(url, timeout = 4000) {
   return frames;
 }
 
-function postPlain(base, slug, fields) {
+function postPlain(base, slug, fields, headers = {}) {
   return fetch(`${base}/r/${slug}/post`, {
     method: 'POST',
-    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    headers: { 'content-type': 'application/x-www-form-urlencoded', ...headers },
     body: new URLSearchParams(fields),
     redirect: 'manual',
   });
@@ -1023,6 +1023,51 @@ test('lobby is the default public plaintext room with nickname identity', async 
     assert.match(pPage, /id="unencrypted-pill"/, 'private rooms keep the UNENCRYPTED pill');
   } finally {
     for (const s of sessions) s.close();
+    await srv.stop();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// No-JS form posts arrive with Origin: null; they must work, and every
+// rejection must be a visible HTML page (never an empty body / white screen).
+// ---------------------------------------------------------------------------
+test('no-JS form posts accept Origin: null and never answer with an empty body', async () => {
+  const srv = await startServer();
+  try {
+    const ok = await postPlain(
+      srv.base,
+      'lobby',
+      { handle: 'origincheck', color: '1', text: 'origin null works' },
+      { origin: 'null' },
+    );
+    assert.equal(ok.status, 303, 'Origin: null (JS-off form post) must be accepted');
+
+    // Rejections render HTML with a readable message, not an empty body.
+    const live = await wsSession(`ws://127.0.0.1:${srv.mainPort}/ws?room=lobby&nick=live-user`);
+    try {
+      const cases = [
+        [await postPlain(srv.base, 'lobby', { handle: 'moderator', text: 'x' }), 400],
+        [await postPlain(srv.base, 'lobby', { handle: 'live-user', text: 'x' }), 400],
+        [await postPlain(srv.base, 'lobby', { handle: 'quiet-moth', text: '' }), 400],
+      ];
+      for (const [res, status] of cases) {
+        assert.equal(res.status, status);
+        const body = await res.text();
+        assert.ok(body.includes('<main class="landing"'), `status ${status} must render a page`);
+        assert.ok(body.includes('hero-title'));
+      }
+    } finally {
+      live.close();
+    }
+
+    // Private rooms: plaintext rejected with an explanatory HTML page.
+    const slug = randomSlug();
+    await createRoomMod(srv.base, slug);
+    const priv = await postPlain(srv.base, slug, { handle: 'quiet-moth', text: 'nope' });
+    assert.equal(priv.status, 403);
+    const privBody = await priv.text();
+    assert.ok(privBody.includes('only accept encrypted messages'));
+  } finally {
     await srv.stop();
   }
 });

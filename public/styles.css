@@ -1374,6 +1374,37 @@ code,
   text-align: center;
 }
 
+/* visible fatal-error overlay: never a blank page on a client crash */
+.fatal {
+  position: fixed;
+  inset: auto 14px 14px 14px;
+  z-index: 200;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 12px 14px;
+  background: var(--surface-2);
+  border: 1px solid rgba(240, 163, 163, 0.45);
+  border-left: 3px solid #f0a3a3;
+  border-radius: 10px;
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55);
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 1.55;
+  color: var(--text);
+}
+
+.fatal strong {
+  font-weight: 600;
+  color: #f0a3a3;
+  overflow-wrap: anywhere;
+}
+
+.fatal span {
+  color: var(--muted);
+  font-size: 10px;
+}
+
 /* ---------------------------------------------------------------------------
    toast
    --------------------------------------------------------------------------- */

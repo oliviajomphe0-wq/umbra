@@ -310,7 +310,7 @@ await app.register(formbody);
 app.addHook('onSend', async (_req, reply, payload) => {
   reply.header(
     'Content-Security-Policy',
-    "default-src 'self'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'",
+    "default-src 'self'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'",
   );
   reply.header('Referrer-Policy', 'no-referrer');
   reply.header('X-Content-Type-Options', 'nosniff');
@@ -333,7 +333,12 @@ await app.register(fastifyStatic, {
 // --- helpers ----------------------------------------------------------------
 function originAllowed(req) {
   const origin = req.headers.origin;
-  if (!origin) return true;
+  // No Origin header, or "null": normal for same-origin form posts without
+  // JavaScript (and for some Tor Browser configurations). There is no
+  // ambient authority to ride here: anonymous posts carry no credentials,
+  // and the only cookie (the no-JS moderator session) is SameSite=Strict,
+  // so a cross-site request never receives it.
+  if (!origin || origin === 'null') return true;
   try {
     return new URL(origin).host === req.headers.host;
   } catch {
@@ -464,8 +469,16 @@ app.post('/api/rooms', async (req, reply) => {
 });
 
 // --- plain POST fallback (JS disabled / Safest mode) ------------------------
+// Every rejection renders a visible HTML error page: an empty-bodied 4xx in a
+// browser navigation is a blank white screen (and that is exactly how a no-JS
+// user "disappears" without ever reaching presence).
+function postError(reply, status, message) {
+  reply.code(status).type('text/html; charset=utf-8');
+  return errorPage({ onion, rooms: roomSummaries(), status, message });
+}
+
 app.post('/r/:slug/post', async (req, reply) => {
-  if (!originAllowed(req)) return reply.code(403).send();
+  if (!originAllowed(req)) return postError(reply, 403, 'Request rejected.');
 
   const { slug } = req.params;
   const room = validSlug(slug) ? rooms.get(slug) : null;
@@ -488,17 +501,33 @@ app.post('/r/:slug/post', async (req, reply) => {
   // Private rooms are encrypted-only: plaintext posts are rejected here,
   // always. The lobby is the public plaintext space; the no-JS fallback
   // can therefore never leak an unencrypted message into an invite room.
-  if (room.kind !== 'lobby') return reply.code(403).send();
+  if (room.kind !== 'lobby') {
+    return postError(
+      reply,
+      403,
+      'Private rooms only accept encrypted messages, which need JavaScript. The public lobby (/r/lobby) is plaintext and works without it.',
+    );
+  }
 
   freshPosters(room);
-  if (!isValidNick(handle)) return reply.code(400).send();
-  if (room.handles.has(handle)) return reply.code(400).send(); // a live WS client owns it
-  if (!text) return reply.code(400).send();
+  if (!isValidNick(handle)) {
+    return postError(
+      reply,
+      400,
+      'Nickname must be 2\u201320 characters: letters, numbers, dash or underscore (and not a reserved name).',
+    );
+  }
+  if (room.handles.has(handle)) {
+    return postError(reply, 400, 'That nickname is already in use here \u2014 pick another.');
+  }
+  if (!text) return postError(reply, 400, 'Message is empty or longer than 2,000 characters.');
 
   let isMod = false;
   let mintModSession = false;
   if (modToken) {
-    if (!verifyModToken(room, modToken)) return reply.code(403).send();
+    if (!verifyModToken(room, modToken)) {
+      return postError(reply, 403, 'Moderator token was not accepted for this room.');
+    }
     isMod = true;
     mintModSession = true;
   } else {
@@ -512,10 +541,14 @@ app.post('/r/:slug/post', async (req, reply) => {
   }
 
   if (room.bannedHandles.has(handle) || room.kickedHandles.has(handle)) {
-    return reply.code(403).send();
+    return postError(reply, 403, 'You were removed from this room by the moderator.');
   }
-  if (!isMod && room.mutedHandles.has(handle)) return reply.code(403).send();
-  if (!isMod && room.locked) return reply.code(403).send();
+  if (!isMod && room.mutedHandles.has(handle)) {
+    return postError(reply, 403, 'You are muted in this room.');
+  }
+  if (!isMod && room.locked) {
+    return postError(reply, 403, 'This room is locked \u2014 only the moderator can post.');
+  }
 
   const message = {
     id: randomBytes(8).toString('base64url'),

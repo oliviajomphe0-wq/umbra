@@ -1,6 +1,98 @@
 (() => {
   'use strict';
 
+  // -------------------------------------------------------------------------
+  // fatal-error safety net: a client-side crash must never leave a blank page
+  // -------------------------------------------------------------------------
+  function shortReason(value) {
+    let text = '';
+    if (value instanceof Error) text = value.message || value.name || 'script error';
+    else if (typeof value === 'string') text = value;
+    else if (value && typeof value.message === 'string') text = value.message;
+    else if (value && typeof value.name === 'string') text = value.name;
+    else text = 'unknown error';
+    return (
+      text
+        .split('\n')[0]
+        // No URLs (they can carry onion addresses) and no long tokens/keys.
+        .replace(/\b(?:https?|wss?):\/\/\S+/gi, '[link]')
+        .replace(/[A-Za-z0-9_-]{43,}/g, '[redacted]')
+        .trim()
+        .slice(0, 90) || 'unknown error'
+    );
+  }
+
+  function showFatal(value) {
+    const reason = shortReason(value);
+    try {
+      const mount =
+        document.getElementById('fatal') || document.createElement('div');
+      mount.id = 'fatal';
+      mount.className = 'fatal';
+      mount.setAttribute('role', 'alert');
+      const strong = document.createElement('strong');
+      strong.textContent = `Umbra couldn't start: ${reason}`;
+      const hint = document.createElement('span');
+      hint.textContent =
+        'Reload the page. If it keeps happening, use a fresh Tor circuit or a different browser.';
+      mount.replaceChildren(strong, hint);
+      (document.body || document.documentElement).appendChild(mount);
+    } catch {
+      /* nothing else we can do */
+    }
+  }
+
+  window.addEventListener('error', (event) => {
+    // Resource load failures (fonts, images) have no message/error: a missing
+    // font must never blank or block the page, so they are ignored.
+    if (event && event.error) showFatal(event.error);
+    else if (event && typeof event.message === 'string' && event.message) showFatal(event.message);
+  });
+  window.addEventListener('unhandledrejection', (event) => {
+    showFatal(event && event.reason ? event.reason : 'unhandled rejection');
+  });
+
+  // -------------------------------------------------------------------------
+  // environment guards: storage and crypto may be unavailable (private mode,
+  // blocked storage, insecure context). The lobby needs neither.
+  // -------------------------------------------------------------------------
+  function usableStorage(kind) {
+    try {
+      const storage = window[kind];
+      if (!storage) return null;
+      const probe = '__umbra_probe__';
+      storage.setItem(probe, '1');
+      storage.removeItem(probe);
+      return storage;
+    } catch {
+      return null; // accessing or writing storage can throw SecurityError
+    }
+  }
+  const sessionStore = usableStorage('sessionStorage');
+
+  function randomBytes(n) {
+    const out = new Uint8Array(n);
+    try {
+      if (window.crypto && typeof window.crypto.getRandomValues === 'function') {
+        window.crypto.getRandomValues(out);
+        return out;
+      }
+    } catch {
+      /* fall through */
+    }
+    for (let i = 0; i < n; i += 1) out[i] = Math.floor(Math.random() * 256);
+    return out;
+  }
+
+  function hasWebCrypto() {
+    try {
+      return !!(window.crypto && window.crypto.subtle && window.isSecureContext !== false);
+    } catch {
+      return false;
+    }
+  }
+
+  try {
   const te = new TextEncoder();
   const td = new TextDecoder();
 
@@ -29,7 +121,7 @@
   function randomSlug() {
     let out = '';
     while (out.length < 12) {
-      const bytes = crypto.getRandomValues(new Uint8Array(16));
+      const bytes = randomBytes(16);
       for (const byte of bytes) {
         if (byte < 248) out += SLUG_ALPHABET[byte % SLUG_ALPHABET.length];
         if (out.length === 12) break;
@@ -185,7 +277,7 @@
         event.preventDefault();
         return;
       }
-      if (!window.crypto || !crypto.subtle || !crypto.getRandomValues) return;
+      if (!hasWebCrypto()) return; // no encryption possible: plain form creates an unkeyed room
 
       event.preventDefault();
       const button = form.querySelector('button');
@@ -217,7 +309,7 @@
         }
         if (!slug) throw new Error('no slug');
 
-        const secret = b64u(crypto.getRandomValues(new Uint8Array(32)));
+        const secret = b64u(randomBytes(32));
         // Both secrets live only in the fragment. #mod=… makes YOU the
         // moderator of this room; bookmark this exact page. The plain
         // invite link (Copy invite) deliberately excludes it.
@@ -339,8 +431,9 @@
   // never sent anywhere except: the mod token in the WS auth message, and
   // handle/color/sid as WS query params (no secrets in any URL).
   function loadStoredSession() {
+    if (!sessionStore) return null;
     try {
-      const raw = sessionStorage.getItem(`umbra:session:${slug}`);
+      const raw = sessionStore.getItem(`umbra:session:${slug}`);
       if (!raw) return null;
       const parsed = JSON.parse(raw);
       return parsed && typeof parsed === 'object' ? parsed : null;
@@ -350,8 +443,9 @@
   }
 
   function saveStoredSession() {
+    if (!sessionStore) return; // blocked storage: identity just won't persist
     try {
-      sessionStorage.setItem(
+      sessionStore.setItem(
         `umbra:session:${slug}`,
         JSON.stringify({
           mod: state.modToken || undefined,
@@ -362,7 +456,7 @@
         }),
       );
     } catch {
-      /* storage unavailable (private mode etc.) — fragment still works */
+      /* quota or race: storage is best-effort, the fragment still works */
     }
   }
 
@@ -487,6 +581,7 @@
   }
 
   async function deriveKey(secret) {
+    if (!hasWebCrypto()) throw new Error('WebCrypto unavailable');
     const raw = unb64u(secret);
     if (raw.length !== 32) throw new Error('bad key length');
     const base = await crypto.subtle.importKey('raw', raw, 'HKDF', false, ['deriveKey']);
@@ -505,7 +600,8 @@
   }
 
   async function encryptMessage(key, text) {
-    const iv = crypto.getRandomValues(new Uint8Array(12));
+    if (!hasWebCrypto()) throw new Error('WebCrypto unavailable');
+    const iv = randomBytes(12);
     const payload = te.encode(JSON.stringify({ v: 1, t: text }));
     const ct = await crypto.subtle.encrypt(
       { name: 'AES-GCM', iv, additionalData: te.encode(slug) },
@@ -516,6 +612,7 @@
   }
 
   async function decryptMessage(key, message) {
+    if (!hasWebCrypto()) throw new Error('WebCrypto unavailable');
     const iv = unb64u(message.iv);
     const ct = unb64u(message.ct);
     const plain = await crypto.subtle.decrypt(
@@ -813,7 +910,11 @@
 
   // --- websocket -----------------------------------------------------------
   function wsOpen() {
-    return state.ws && state.ws.readyState === WebSocket.OPEN;
+    try {
+      return !!state.ws && state.ws.readyState === WebSocket.OPEN;
+    } catch {
+      return false;
+    }
   }
 
   function sendOnSocket(payload) {
@@ -847,9 +948,26 @@
       : state.handle
         ? `&h=${encodeURIComponent(state.handle)}&c=${Number(state.savedColor) || 0}`
         : '';
-    const socket = new WebSocket(
-      `${proto}//${location.host}/ws?room=${encodeURIComponent(slug)}${sidQs}${handleQs}`,
-    );
+    if (typeof WebSocket === 'undefined') {
+      // No WebSocket at all: the server-rendered form still works (lobby /
+      // no-JS), so say what's happening instead of failing silently.
+      setConn('down', 'no websocket \u2014 using form fallback');
+      return;
+    }
+
+    let socket;
+    try {
+      socket = new WebSocket(
+        `${proto}//${location.host}/ws?room=${encodeURIComponent(slug)}${sidQs}${handleQs}`,
+      );
+    } catch {
+      // Constructor can throw (e.g. CSP blocking the connection). Show it
+      // and retry with backoff rather than blanking.
+      setConn('down', 'disconnected, retrying');
+      state.retry = Math.min(state.retry + 1, 6);
+      state.connectTimer = setTimeout(connect, Math.min(1000 * 2 ** (state.retry - 1), 15000));
+      return;
+    }
     state.ws = socket;
 
     // A handshake that hangs (slow Tor circuit, dropped connection) must
@@ -1108,7 +1226,7 @@
     try {
       envelope = await encryptMessage(state.key, text);
     } catch {
-      toast('encryption failed');
+      toast(hasWebCrypto() ? 'encryption failed' : 'encryption unavailable \u2014 this browser blocks WebCrypto');
       return;
     }
     if (!sendOnSocket({ type: 'send', m: envelope })) {
@@ -1286,13 +1404,23 @@
     // The lobby is plaintext-only: never derive/send ciphertext there.
     const secret = isLobby ? null : state.roomKey;
     if (secret) {
-      try {
-        state.key = await deriveKey(secret);
-        state.mode = 'enc';
-      } catch {
+      if (!hasWebCrypto()) {
+        // Private rooms need WebCrypto; say so clearly instead of failing
+        // silently. (The lobby never needs it.)
         state.key = null;
         state.mode = 'plain';
-        setBanner('the key in this link is malformed \u2014 messages may not decrypt');
+        lockRoom(
+          'this private room needs WebCrypto for end-to-end encryption, and this browser blocks it \u2014 enable JavaScript/secure context, or use the public lobby',
+        );
+      } else {
+        try {
+          state.key = await deriveKey(secret);
+          state.mode = 'enc';
+        } catch {
+          state.key = null;
+          state.mode = 'plain';
+          setBanner('the key in this link is malformed \u2014 messages may not decrypt');
+        }
       }
     }
 
@@ -1311,4 +1439,9 @@
       connect();
     }
   });
+  } catch (err) {
+    // Any synchronous startup failure becomes a visible message, never a
+    // blank page.
+    showFatal(err);
+  }
 })();
