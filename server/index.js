@@ -46,6 +46,12 @@ const RATE_STRIKES = 30;
 const MAX_WS_PAYLOAD = 16 * 1024;
 const MAX_CREATES_PER_MIN = 60;
 const PRESENCE_WINDOW_MS = 120 * 1000;       // no-JS posters count as present
+// Session stability: identity is keyed by session id (not socket), a closed
+// socket keeps its member present for a grace period, and dead sockets are
+// detected by heartbeat.
+const PING_MS = envInt('UMBRA_PING_MS', 20 * 1000);       // server ping cadence
+const GRACE_MS = envInt('UMBRA_GRACE_MS', 15 * 1000);     // reconnect grace
+const CLIENT_SILENCE_MS = 45 * 1000;                      // client gives up after silence
 const SLUG_RE = /^[a-z0-9]{12}$/;
 const HANDLE_RE = /^[a-z]{2,16}(?:-[a-z]{2,16}){1,2}$/;
 const SLUG_ALPHABET = 'abcdefghjkmnpqrstuvwxyz23456789';
@@ -74,7 +80,10 @@ function createRoom(slug, modHash = null, kind = 'private') {
     createdAt: Date.now(),
     lastActivity: Date.now(),
     messages: [],
-    clients: new Set(),
+    // Durable per-room identity keyed by client session id (never by
+    // socket): survives Tor dropping/reopening connections.
+    sessions: new Map(), // sid -> { sid, handle, color, isMod, muted, ws, lastSeen, graceTimer }
+    presenceVersion: 0,
     handles: new Set(),
     posters: new Map(), // handle -> { ts, color, mod } (no-JS posters)
     // Moderation state. Only the sha256 hash of the room's moderator token
@@ -84,7 +93,6 @@ function createRoom(slug, modHash = null, kind = 'private') {
     notice: '',
     bannedSids: new Set(),
     bannedHandles: new Set(),
-    mutedSids: new Set(),
     mutedHandles: new Set(),
     kickedHandles: new Set(),
     // No-JS moderator sessions: random ids minted after a token POST, kept
@@ -200,59 +208,61 @@ function freshPosters(room) {
 }
 
 function presenceOf(room) {
-  return room.clients.size + freshPosters(room);
+  return presentMembers(room).length;
 }
 
-// Public member list (safe for everyone): handles, colors, moderator flags.
-// Session ids are deliberately excluded — those go only to moderators.
-function publicMembers(room) {
+// One entry per unique member: sessions (deduped by session id, including
+// those in their reconnect grace period) plus no-JS posters whose handle is
+// not already a live session. Never double-counts a handle.
+function presentMembers(room) {
   freshPosters(room);
   const members = [];
-  const wsHandles = new Set();
-  for (const client of room.clients) {
-    wsHandles.add(client.handle);
-    members.push({ handle: client.handle, color: client.color, mod: client.isMod === true });
-  }
-  for (const [handle, poster] of room.posters) {
-    if (wsHandles.has(handle)) continue;
+  const seen = new Set();
+  for (const session of room.sessions.values()) {
+    if (seen.has(session.handle)) continue;
+    seen.add(session.handle);
     members.push({
-      handle,
-      color: poster?.color ?? 0,
-      mod: poster?.mod === true,
-    });
-  }
-  return members;
-}
-
-// Moderator-only member list: adds the per-connection session id needed to
-// kick/ban/mute a specific socket, plus mute state.
-function modMembers(room) {
-  freshPosters(room);
-  const members = [];
-  const wsHandles = new Set();
-  for (const client of room.clients) {
-    wsHandles.add(client.handle);
-    members.push({
-      sid: client.sid,
-      handle: client.handle,
-      color: client.color,
-      mod: client.isMod === true,
-      muted: room.mutedSids.has(client.sid),
+      handle: session.handle,
+      color: session.color,
+      mod: session.isMod === true,
+      sid: session.sid,
+      connected: Boolean(session.ws),
+      muted: session.muted === true,
       kind: 'ws',
     });
   }
   for (const [handle, poster] of room.posters) {
-    if (wsHandles.has(handle)) continue;
+    if (seen.has(handle)) continue;
+    seen.add(handle);
     members.push({
-      sid: null,
       handle,
       color: poster?.color ?? 0,
       mod: poster?.mod === true,
+      sid: null,
+      connected: true,
       muted: room.mutedHandles.has(handle),
       kind: 'plain',
     });
   }
   return members;
+}
+
+// Public member list (safe for everyone): handles, colors, moderator flags.
+// Session ids are deliberately excluded — those go only to moderators.
+function publicMembers(room) {
+  return presentMembers(room).map((m) => ({
+    handle: m.handle,
+    color: m.color,
+    mod: m.mod,
+    connected: m.connected,
+    kind: m.kind,
+  }));
+}
+
+// Moderator-only member list: adds the session id needed to kick/ban/mute a
+// specific member, plus mute state.
+function modMembers(room) {
+  return presentMembers(room);
 }
 
 function roomSummaries() {
@@ -614,20 +624,31 @@ function send(ws, payload) {
 
 function broadcast(room, payload) {
   const data = JSON.stringify(payload);
-  for (const client of room.clients) {
-    if (client.ws.readyState === client.ws.OPEN) client.ws.send(data);
+  for (const session of room.sessions.values()) {
+    const ws = session.ws;
+    if (ws && ws.readyState === ws.OPEN) ws.send(data);
   }
 }
 
 function sendModMembers(room) {
   const members = modMembers(room);
-  for (const client of room.clients) {
-    if (client.isMod) send(client.ws, { type: 'mod-members', members });
+  for (const session of room.sessions.values()) {
+    if (session.isMod && session.ws) send(session.ws, { type: 'mod-members', members });
   }
 }
 
+// Presence is versioned and idempotent: every broadcast carries the full
+// member list plus a monotonically increasing version, and clients drop
+// anything older than what they already have (out-of-order delivery over
+// Tor can reorder frames).
 function broadcastPresence(room) {
-  broadcast(room, { type: 'presence', n: presenceOf(room), members: publicMembers(room) });
+  room.presenceVersion += 1;
+  broadcast(room, {
+    type: 'presence',
+    v: room.presenceVersion,
+    n: presenceOf(room),
+    members: publicMembers(room),
+  });
   sendModMembers(room);
 }
 
@@ -670,33 +691,36 @@ function acceptEnvelope(input) {
 // ---------------------------------------------------------------------------
 function destroyRoom(room) {
   rooms.delete(room.slug);
-  for (const client of [...room.clients]) {
-    send(client.ws, { type: 'room-closed' });
+  for (const session of room.sessions.values()) {
+    if (session.graceTimer) clearTimeout(session.graceTimer);
+    const ws = session.ws;
+    if (!ws) continue;
+    send(ws, { type: 'room-closed' });
     try {
-      client.ws.close(1008, 'room closed by moderator');
+      ws.close(1008, 'room closed by moderator');
     } catch {
       /* ignore */
     }
   }
-  room.clients.clear();
+  room.sessions.clear();
   room.handles.clear();
 }
 
-function handleModAuth(client, token) {
-  const { room, ws } = client;
-  if (client.isMod) {
+function handleModAuth(conn, token) {
+  const { room, ws, session } = conn;
+  if (session.isMod) {
     send(ws, { type: 'mod-ok', mod: true, members: modMembers(room) });
     return;
   }
   if (verifyModToken(room, token)) {
-    client.isMod = true;
+    session.isMod = true;
     send(ws, { type: 'mod-ok', mod: true, members: modMembers(room) });
     broadcastPresence(room); // everyone's member list gains the badge
     return;
   }
-  client.modStrikes += 1;
+  conn.modStrikes += 1;
   send(ws, { type: 'mod-denied' });
-  if (client.modStrikes >= 30) {
+  if (conn.modStrikes >= 30) {
     try {
       ws.close(1008, 'moderator auth failed');
     } catch {
@@ -713,32 +737,38 @@ function sanitizeNotice(input) {
 function resolveTarget(room, payload) {
   const sid = typeof payload?.sid === 'string' ? payload.sid : '';
   const handle = typeof payload?.handle === 'string' ? payload.handle : '';
-  let client = null;
-  if (sid) {
-    for (const candidate of room.clients) {
-      if (candidate.sid === sid) {
-        client = candidate;
-        break;
-      }
-    }
-  }
-  if (!client && handle) {
-    for (const candidate of room.clients) {
+  let session = sid ? room.sessions.get(sid) : null;
+  if (!session && handle) {
+    for (const candidate of room.sessions.values()) {
       if (candidate.handle === handle) {
-        client = candidate;
+        session = candidate;
         break;
       }
     }
   }
-  return { client, sid: sid || client?.sid || '', handle: handle || client?.handle || '' };
+  return {
+    session: session || null,
+    sid: sid || session?.sid || '',
+    handle: handle || session?.handle || '',
+  };
 }
 
-function handleModAction(client, payload) {
-  const { room, ws } = client;
-  if (!client.isMod) {
-    client.modStrikes += 1;
+// Immediate removal (kick/ban): no grace period, and the socket's close
+// handler must not start one either (session.ws is cleared first).
+function sessionLeaveNow(room, session) {
+  if (session.graceTimer) clearTimeout(session.graceTimer);
+  session.graceTimer = null;
+  session.ws = null;
+  room.sessions.delete(session.sid);
+  room.handles.delete(session.handle);
+}
+
+function handleModAction(conn, payload) {
+  const { room, ws, session } = conn;
+  if (!session.isMod) {
+    conn.modStrikes += 1;
     send(ws, { type: 'error', error: 'forbidden' });
-    if (client.modStrikes >= RATE_STRIKES) {
+    if (conn.modStrikes >= RATE_STRIKES) {
       try {
         ws.close(1008, 'moderator auth required');
       } catch {
@@ -801,43 +831,51 @@ function handleModAction(client, payload) {
     case 'mod-mute':
     case 'mod-unmute': {
       const target = resolveTarget(room, payload);
-      if (target.client && target.client === client) {
+      if (target.session && target.session === session) {
         send(ws, { type: 'error', error: 'cannot moderate yourself' });
         return;
       }
 
+      const targetWs = target.session?.ws || null;
       if (payload.type === 'mod-kick') {
-        if (target.client) {
-          send(target.client.ws, { type: 'kicked' });
-          try {
-            target.client.ws.close(1008, 'kicked by moderator');
-          } catch {
-            /* ignore */
+        if (target.session) {
+          if (targetWs) {
+            send(targetWs, { type: 'kicked' });
+            try {
+              targetWs.close(1008, 'kicked by moderator');
+            } catch {
+              /* ignore */
+            }
           }
+          sessionLeaveNow(room, target.session);
         } else if (target.handle) {
           room.kickedHandles.add(target.handle);
           room.posters.delete(target.handle);
         }
       } else if (payload.type === 'mod-ban') {
-        if (target.sid) room.bannedSids.add(target.sid);
-        if (target.handle) room.bannedHandles.add(target.handle);
-        if (target.client) {
-          send(target.client.ws, { type: 'banned' });
-          try {
-            target.client.ws.close(1008, 'banned by moderator');
-          } catch {
-            /* ignore */
+        if (target.session) {
+          // Bans are per session id (never IP): this sid may not come back.
+          room.bannedSids.add(target.session.sid);
+          room.bannedHandles.add(target.session.handle);
+          if (targetWs) {
+            send(targetWs, { type: 'banned' });
+            try {
+              targetWs.close(1008, 'banned by moderator');
+            } catch {
+              /* ignore */
+            }
           }
+          sessionLeaveNow(room, target.session);
+        } else if (target.handle) {
+          room.bannedHandles.add(target.handle);
+          room.posters.delete(target.handle);
         }
-        if (target.handle) room.posters.delete(target.handle);
-      } else if (payload.type === 'mod-mute') {
-        if (target.sid) room.mutedSids.add(target.sid);
-        if (target.handle) room.mutedHandles.add(target.handle);
-        if (target.client) send(target.client.ws, { type: 'muted', muted: true });
-      } else {
-        if (target.sid) room.mutedSids.delete(target.sid);
-        if (target.handle) room.mutedHandles.delete(target.handle);
-        if (target.client) send(target.client.ws, { type: 'muted', muted: false });
+      } else if (target.session) {
+        target.session.muted = payload.type === 'mod-mute';
+        if (targetWs) send(targetWs, { type: 'muted', muted: target.session.muted });
+      } else if (target.handle) {
+        if (payload.type === 'mod-mute') room.mutedHandles.add(target.handle);
+        else room.mutedHandles.delete(target.handle);
       }
       broadcastPresence(room);
       return;
@@ -849,8 +887,8 @@ function handleModAction(client, payload) {
 }
 
 // Lobby nickname changes, validated server-side. Empty nick = random.
-function handleSetNick(client, nickInput) {
-  const { room, ws } = client;
+function handleSetNick(conn, nickInput) {
+  const { room, ws, session } = conn;
   if (room.kind !== 'lobby') {
     send(ws, { type: 'nick-error', error: 'private rooms assign handles' });
     return;
@@ -868,8 +906,9 @@ function handleSetNick(client, nickInput) {
     send(ws, { type: 'nick-error', error: 'invalid' });
     return;
   } else {
+    // "Taken" applies only to a DIFFERENT session id (or a no-JS poster).
     const taken =
-      [...room.clients].some((c) => c !== client && c.handle === nick) ||
+      [...room.sessions.values()].some((s) => s !== session && s.handle === nick) ||
       room.posters.has(nick);
     if (taken) {
       send(ws, { type: 'nick-error', error: 'taken' });
@@ -878,18 +917,25 @@ function handleSetNick(client, nickInput) {
     next = nick;
   }
 
-  if (next !== client.handle) {
-    room.handles.delete(client.handle);
-    client.handle = next;
+  if (next !== session.handle) {
+    room.handles.delete(session.handle);
+    session.handle = next;
     room.handles.add(next);
   }
-  send(ws, { type: 'nick-ok', handle: client.handle, color: client.color });
+  send(ws, { type: 'nick-ok', handle: session.handle, color: session.color });
   broadcastPresence(room);
 }
 
 function attach(ws, room, presentedSid = '', wantHandle = '', wantColor = NaN) {
+  // Session identity comes from the client (sessionStorage, memory fallback)
+  // and is the ONLY key for nickname ownership, presence, bans and mute.
+  const sid =
+    presentedSid && SID_RE.test(presentedSid)
+      ? presentedSid
+      : randomBytes(12).toString('base64url');
+
   // A banned session presenting its old session id never gets in.
-  if (presentedSid && SID_RE.test(presentedSid) && room.bannedSids.has(presentedSid)) {
+  if (room.bannedSids.has(sid)) {
     send(ws, { type: 'banned' });
     try {
       ws.close(1008, 'banned by moderator');
@@ -899,105 +945,134 @@ function attach(ws, room, presentedSid = '', wantHandle = '', wantColor = NaN) {
     return;
   }
 
-  let sid =
-    presentedSid && SID_RE.test(presentedSid)
-      ? presentedSid
-      : randomBytes(12).toString('base64url');
-  for (const other of room.clients) {
-    if (other.sid === sid) {
-      sid = randomBytes(12).toString('base64url');
-      break;
+  const existing = room.sessions.get(sid);
+  const resumed = Boolean(existing);
+  if (existing && existing.ws && existing.ws !== ws) {
+    // Same session id on a newer socket: the new connection REPLACES the old
+    // one quietly and inherits nickname, color and moderator state. The old
+    // socket is told so its tab can show "opened elsewhere".
+    const old = existing.ws;
+    old.umbraSuperseded = true;
+    existing.ws = null;
+    send(old, { type: 'replaced' });
+    try {
+      old.close(4001, 'opened elsewhere');
+    } catch {
+      /* ignore */
     }
   }
 
+  const session = existing || {
+    sid,
+    handle: null,
+    color: null,
+    isMod: false,
+    muted: false,
+    ws: null,
+    lastSeen: Date.now(),
+    graceTimer: null,
+  };
+  if (session.graceTimer) {
+    clearTimeout(session.graceTimer); // resumed within grace: no leave/rejoin
+    session.graceTimer = null;
+  }
+  session.ws = ws;
+  session.lastSeen = Date.now();
+  room.sessions.set(sid, session);
+
   // Identity selection.
-  // Lobby: the client presents a chosen nickname (?nick=); we honor it only
-  // if valid, unreserved and free (live clients + fresh posters), else we
-  // assign a random one and report nickStatus so the client can prompt.
-  // Private rooms: honor a previously assigned handle (?h=&c=) if free.
-  let handle;
-  let color;
+  // Lobby: the client presents a nickname (?nick=). An existing session for
+  // this sid KEEPS its nickname (reconnects are never told "taken" for their
+  // own name); a new session gets the requested one if valid and free, else a
+  // random one with a nickStatus the client can act on.
+  // Private rooms: keep the session's handle, or honor ?h= for a new one.
   let nickStatus = null;
   if (room.kind === 'lobby') {
     freshPosters(room);
-    const nickTaken = (nick) => room.handles.has(nick) || room.posters.has(nick);
-    if (wantHandle) {
+    if (session.handle) {
+      nickStatus = 'resumed';
+    } else if (wantHandle) {
       // wantHandle carries ?nick= for lobby connections (see upgrade).
       if (isReservedHandle(wantHandle)) {
         nickStatus = 'reserved';
-        handle = lobbyRandomNick(room);
       } else if (!NICK_RE.test(wantHandle)) {
         nickStatus = 'invalid';
-        handle = lobbyRandomNick(room);
-      } else if (nickTaken(wantHandle)) {
+      } else if (room.handles.has(wantHandle) || room.posters.has(wantHandle)) {
         nickStatus = 'taken';
-        handle = lobbyRandomNick(room);
       } else {
         nickStatus = 'ok';
-        handle = wantHandle;
+        session.handle = wantHandle;
       }
+      if (!session.handle) session.handle = lobbyRandomNick(room);
     } else {
       nickStatus = 'random';
-      handle = lobbyRandomNick(room);
+      session.handle = lobbyRandomNick(room);
     }
-    color =
-      Number.isInteger(wantColor) && wantColor >= 0 && wantColor < COLORS
-        ? wantColor
-        : randomInt(COLORS);
-  } else if (
-    HANDLE_RE.test(wantHandle) &&
-    !isReservedHandle(wantHandle) &&
-    !room.handles.has(wantHandle)
-  ) {
-    handle = wantHandle;
-    color =
-      Number.isInteger(wantColor) && wantColor >= 0 && wantColor < COLORS
-        ? wantColor
-        : randomInt(COLORS);
+    if (session.color == null) {
+      session.color =
+        Number.isInteger(wantColor) && wantColor >= 0 && wantColor < COLORS
+          ? wantColor
+          : randomInt(COLORS);
+    }
   } else {
-    handle = uniqueHandle(room.handles);
-    color = randomInt(COLORS);
+    if (!session.handle) {
+      if (
+        HANDLE_RE.test(wantHandle) &&
+        !isReservedHandle(wantHandle) &&
+        !room.handles.has(wantHandle)
+      ) {
+        session.handle = wantHandle;
+      } else {
+        session.handle = uniqueHandle(room.handles);
+      }
+    }
+    if (session.color == null) {
+      session.color =
+        Number.isInteger(wantColor) && wantColor >= 0 && wantColor < COLORS
+          ? wantColor
+          : randomInt(COLORS);
+    }
   }
-  const client = {
+  room.handles.add(session.handle);
+
+  const conn = {
     ws,
     room,
-    handle,
-    color,
-    sid,
-    isMod: false,
+    session,
+    sid: session.sid,
     modStrikes: 0,
     tokens: RATE_BURST,
     lastRefill: Date.now(),
     strikes: 0,
-    alive: true,
   };
 
-  room.clients.add(client);
-  room.handles.add(handle);
   totalWsConnections += 1;
 
   send(ws, {
     type: 'welcome',
-    handle,
-    color,
+    handle: session.handle,
+    color: session.color,
     sid,
-    mod: false,
+    mod: session.isMod === true,
+    resumed,
     room: room.slug,
     kind: room.kind,
     nickStatus,
     presence: presenceOf(room),
+    presenceVersion: room.presenceVersion,
     members: publicMembers(room),
     locked: room.locked === true,
     notice: room.notice,
     messages: room.messages.slice(-100),
   });
-  if (room.mutedSids.has(sid) || room.mutedHandles.has(handle)) {
-    send(ws, { type: 'muted', muted: true });
-  }
+  if (session.muted) send(ws, { type: 'muted', muted: true });
+  // A resumed moderator keeps the toolbar without re-entering the token
+  // (the client re-authenticates anyway on every open).
+  if (session.isMod) send(ws, { type: 'mod-ok', mod: true, members: modMembers(room) });
   broadcastPresence(room);
 
   ws.on('pong', () => {
-    client.alive = true;
+    ws.umbraMissedPongs = 0;
   });
 
   ws.on('message', (data, isBinary) => {
@@ -1014,30 +1089,34 @@ function attach(ws, room, presentedSid = '', wantHandle = '', wantColor = NaN) {
     }
     if (!payload || typeof payload !== 'object') return;
 
+    // App-level keepalive: answered even on an otherwise idle connection so
+    // the client can detect a half-open socket in both directions.
+    if (payload.type === 'keepalive') {
+      send(ws, { type: 'pong' });
+      return;
+    }
+
     // Control plane first: moderator auth + actions are not billed to the
     // chat rate-limit bucket (and are re-authorized server-side every time).
     if (payload.type === 'auth-mod') {
-      handleModAuth(client, payload.token);
+      handleModAuth(conn, payload.token);
       return;
     }
     if (typeof payload.type === 'string' && payload.type.startsWith('mod-')) {
-      handleModAction(client, payload);
+      handleModAction(conn, payload);
       return;
     }
     if (payload.type === 'set-nick') {
-      handleSetNick(client, payload.nick);
+      handleSetNick(conn, payload.nick);
       return;
     }
     if (payload.type !== 'send') return;
 
-    const muted =
-      !client.isMod &&
-      (room.mutedSids.has(client.sid) || room.mutedHandles.has(client.handle));
-    if (muted) {
+    if (session.muted) {
       send(ws, { type: 'error', error: 'muted' });
       return;
     }
-    if (room.locked && !client.isMod) {
+    if (room.locked && !session.isMod) {
       send(ws, { type: 'error', error: 'room locked' });
       return;
     }
@@ -1057,13 +1136,13 @@ function attach(ws, room, presentedSid = '', wantHandle = '', wantColor = NaN) {
       }
     }
 
-    if (!refill(client)) {
-      client.strikes += 1;
+    if (!refill(conn)) {
+      conn.strikes += 1;
       send(ws, { type: 'error', error: 'slow down' });
-      if (client.strikes >= RATE_STRIKES) ws.close(1008, 'rate limit');
+      if (conn.strikes >= RATE_STRIKES) ws.close(1008, 'rate limit');
       return;
     }
-    client.tokens -= 1;
+    conn.tokens -= 1;
 
     const envelope = acceptEnvelope(payload.m);
     if (!envelope) {
@@ -1074,12 +1153,12 @@ function attach(ws, room, presentedSid = '', wantHandle = '', wantColor = NaN) {
 
     const message = {
       id: randomBytes(8).toString('base64url'),
-      handle: client.handle,
-      color: client.color,
+      handle: session.handle,
+      color: session.color,
       ...envelope,
-      // Server-stamped from the verified connection state only. Any
+      // Server-stamped from the verified session state only. Any
       // client-supplied role/mod fields above are ignored by construction.
-      mod: client.isMod === true,
+      mod: session.isMod === true,
       ts: Date.now(),
     };
     storeMessage(room, message);
@@ -1092,14 +1171,42 @@ function attach(ws, room, presentedSid = '', wantHandle = '', wantColor = NaN) {
       counted = false;
       totalWsConnections = Math.max(0, totalWsConnections - 1);
     }
-    room.clients.delete(client);
-    room.handles.delete(handle);
-    broadcastPresence(room);
+    if (ws.umbraSuperseded) return; // identity already moved to a newer socket
+    if (session.ws !== ws) return;  // replaced/kicked/removed elsewhere
+    session.ws = null;
+    session.lastSeen = Date.now();
+    if (room.sessions.get(session.sid) !== session) return;
+
+    // Grace period: the member stays listed as present for GRACE_MS. Only if
+    // they don't resume is a single "left" broadcast made.
+    const timer = setTimeout(() => {
+      session.graceTimer = null;
+      if (session.ws) return;
+      if (room.sessions.get(session.sid) !== session) return;
+      room.sessions.delete(session.sid);
+      room.handles.delete(session.handle);
+      broadcastPresence(room);
+    }, GRACE_MS);
+    timer.unref?.();
+    session.graceTimer = timer;
+
+    // Moderators see the socket drop immediately; the public count does not
+    // flap for a quick resume.
+    sendModMembers(room);
   });
 
   ws.on('error', () => {
     /* never log connection details */
   });
+}
+
+// Live sockets for a room (sessions in their grace period hold no socket).
+function activeConnections(room) {
+  let n = 0;
+  for (const session of room.sessions.values()) {
+    if (session.ws) n += 1;
+  }
+  return n;
 }
 
 app.server.on('upgrade', (req, socket, head) => {
@@ -1126,7 +1233,7 @@ app.server.on('upgrade', (req, socket, head) => {
     socket.destroy();
     return;
   }
-  if (room.clients.size >= ROOM_CAP) {
+  if (activeConnections(room) >= ROOM_CAP) {
     socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n');
     socket.destroy();
     return;
@@ -1169,29 +1276,33 @@ setInterval(() => {
     // Evict rooms with no clients and no activity for ROOM_IDLE_MS (24h by
     // default). A room people are sitting in is not idle, even if quiet.
     // The lobby is permanent: its messages expire above, the room never does.
-    if (room.kind !== 'lobby' && room.clients.size === 0 && room.lastActivity < idleCutoff) {
+    if (room.kind !== 'lobby' && room.sessions.size === 0 && room.lastActivity < idleCutoff) {
       rooms.delete(room.slug);
     }
   }
 }, SWEEP_MS).unref();
 
-// Drop sockets that stopped answering pings.
+// Drop sockets that stop answering pings: ping every PING_MS, terminate after
+// two missed pongs (~2 intervals). A terminated socket goes through the normal
+// close path, so the session keeps its grace period.
 setInterval(() => {
   for (const room of rooms.values()) {
-    for (const client of room.clients) {
-      if (!client.alive) {
-        client.ws.terminate();
+    for (const session of room.sessions.values()) {
+      const ws = session.ws;
+      if (!ws) continue;
+      if ((ws.umbraMissedPongs || 0) >= 2) {
+        ws.terminate();
         continue;
       }
-      client.alive = false;
+      ws.umbraMissedPongs = (ws.umbraMissedPongs || 0) + 1;
       try {
-        client.ws.ping();
+        ws.ping();
       } catch {
         /* ignore */
       }
     }
   }
-}, 30_000).unref();
+}, PING_MS).unref();
 
 // ---------------------------------------------------------------------------
 // Health server (loopback only; never forwarded by Tor)

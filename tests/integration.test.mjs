@@ -166,6 +166,9 @@ function wsSession(url) {
         });
       },
     };
+    ws.on('close', (code) => {
+      session.closeCode = code;
+    });
     const timer = setTimeout(() => {
       if (!done) {
         done = true;
@@ -1004,9 +1007,14 @@ test('lobby is the default public plaintext room with nickname identity', async 
       const h = await (await fetch(`http://127.0.0.1:${srv.healthPort}/health`)).json();
       return h.connections === 1;
     }, 6000, 'alice socket gone');
-    const alice2 = await wsSession(lobbyWs('&nick=alice_1'));
+    // Reconnecting with the SAME session id keeps the nickname; a different
+    // session id would be told it is taken during the grace period.
+    const alice2 = await wsSession(lobbyWs(`&nick=alice_1&sid=${encodeURIComponent(alice.welcome.sid)}`));
     sessions.push(alice2);
-    assert.equal(alice2.welcome.nickStatus, 'ok');
+    assert.ok(
+      ['resumed', 'ok'].includes(alice2.welcome.nickStatus),
+      `same-session reconnect must keep the nick, got ${alice2.welcome.nickStatus}`,
+    );
     assert.equal(alice2.welcome.handle, 'alice_1');
 
     // Private rooms still refuse plaintext outright (POST fallback).
@@ -1076,7 +1084,9 @@ test('no-JS form posts accept Origin: null and never answer with an empty body',
 // Lobby presence: every join/leave/nick-change/reconnect reaches everyone
 // ---------------------------------------------------------------------------
 test('lobby presence stays consistent for 3 then 5 clients, nick change, reconnect', async () => {
-  const srv = await startServer();
+  // Short grace so the deliberate leave below is observable quickly; the
+  // default 15s grace has its own tests further down.
+  const srv = await startServer({ UMBRA_GRACE_MS: '600' });
   const sessions = [];
   const urlFor = (qs = '') => `ws://127.0.0.1:${srv.mainPort}/ws?room=lobby${qs}`;
   const lastPresence = (c) => [...c.frames].reverse().find((f) => f.type === 'presence');
@@ -1160,11 +1170,182 @@ test('lobby presence stays consistent for 3 then 5 clients, nick change, reconne
     // Static guards for the client side of the bug: disconnects must be
     // visible, and an assigned (prefilled) nickname auto-confirms.
     const appJs = await readFile(path.join(root, 'public', 'app.js'), 'utf8');
-    assert.ok(appJs.includes('disconnected, retrying'), 'drop must be visible in the UI');
-    assert.ok(
-      appJs.includes("payload.nickStatus === 'random'") || appJs.includes('nickStatus === \'ok\' || payload.nickStatus === \'random\''),
-      'assigned nickname must auto-confirm',
+    assert.ok(appJs.includes("'reconnecting'"), 'drop must be visible in the UI');
+    assert.ok(appJs.includes('keepalive'), 'app-level keepalive expected');
+    assert.ok(appJs.includes('opened elsewhere'), 'two-tab takeover must be surfaced');
+    assert.ok(appJs.includes("payload.nickStatus === 'random'") || appJs.includes("nickStatus === 'resumed'"), 'assigned nickname must auto-confirm');
+  } finally {
+    for (const s of sessions) s.close();
+    await srv.stop();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Session stability: half-open sockets, rapid reconnects, random drops,
+// two-tab takeover, idle stability. Identity is keyed by session id, never
+// by socket, and presence is versioned + idempotent.
+// ---------------------------------------------------------------------------
+function presenceNs(session) {
+  return session.frames.filter((f) => f.type === 'presence').map((f) => Number(f.n));
+}
+
+function afterFirst(ns, value) {
+  const i = ns.indexOf(value);
+  return i < 0 ? [] : ns.slice(i);
+}
+
+test('half-open socket: heartbeat terminates it, presence holds through grace, leaves once', async () => {
+  const srv = await startServer({ UMBRA_PING_MS: '250', UMBRA_GRACE_MS: '900' });
+  try {
+    const url = 'ws://127.0.0.1:' + srv.mainPort + '/ws?room=lobby';
+    const watcher = await wsSession(`${url}&nick=watcher`);
+    const sid = `half${randomBytes(6).toString('hex')}`;
+
+    // autoPong:false = a half-open peer that never answers pings.
+    const half = new WebSocket(`${url}&nick=halfopen&sid=${sid}`, { autoPong: false });
+    await new Promise((resolve, reject) => {
+      half.on('message', (d) => {
+        if (JSON.parse(d).type === 'welcome') resolve();
+      });
+      half.on('error', reject);
+    });
+    await watcher.waitFor(
+      (f) => f.type === 'presence' && f.members.some((m) => m.handle === 'halfopen'),
+      'half-open member seen',
     );
+
+    await new Promise((resolve) => half.on('close', resolve)); // heartbeat killed it
+    const duringGrace = [...watcher.frames].reverse().find((f) => f.type === 'presence');
+    assert.ok(
+      duringGrace.members.some((m) => m.handle === 'halfopen'),
+      'member stays present during the grace period',
+    );
+    assert.equal(duringGrace.n, 2, 'no immediate count drop on socket loss');
+
+    await waitFor(() => {
+      const last = [...watcher.frames].reverse().find((f) => f.type === 'presence');
+      return last && last.n === 1 && !last.members.some((m) => m.handle === 'halfopen');
+    }, 8000, 'single leave after grace');
+
+    const ns = presenceNs(watcher);
+    assert.ok(!ns.includes(0), `never a phantom zero: ${ns}`);
+    watcher.close();
+  } finally {
+    await srv.stop();
+  }
+});
+
+test('rapid reconnects keep the nickname and never flap the count', async () => {
+  const srv = await startServer();
+  try {
+    const sid = `rapid${randomBytes(6).toString('hex')}`;
+    const url = (nick) =>
+      `ws://127.0.0.1:${srv.mainPort}/ws?room=lobby&nick=${nick}&sid=${sid}`;
+    const watcher = await wsSession(`ws://127.0.0.1:${srv.mainPort}/ws?room=lobby&nick=watcher`);
+    let current = await wsSession(url('rapid-one'));
+    assert.equal(current.welcome.handle, 'rapid-one');
+    await watcher.waitFor((f) => f.type === 'presence' && f.n === 2, 'both present');
+
+    for (let i = 0; i < 5; i += 1) {
+      current.close();
+      // Often reconnects before the old socket's close is even processed.
+      current = await wsSession(url('rapid-one'));
+      assert.equal(current.welcome.handle, 'rapid-one', 'nickname kept across reconnect');
+      assert.ok(
+        ['resumed', 'ok'].includes(current.welcome.nickStatus),
+        `own nick must never be "taken", got ${current.welcome.nickStatus}`,
+      );
+    }
+
+    await new Promise((r) => setTimeout(r, 800)); // let any stale grace timers fire
+    const ns = afterFirst(presenceNs(watcher), 2);
+    assert.ok(ns.every((n) => n === 2), `presence never dipped: ${presenceNs(watcher)}`);
+    current.close();
+    watcher.close();
+  } finally {
+    await srv.stop();
+  }
+});
+
+test('5 clients with random drops keep a stable count and identity', async () => {
+  const srv = await startServer();
+  try {
+    const base = `ws://127.0.0.1:${srv.mainPort}/ws?room=lobby`;
+    const watcher = await wsSession(`${base}&nick=watcher`);
+    const clients = [];
+    for (let i = 0; i < 5; i += 1) {
+      const c = { sid: `drop${i}${randomBytes(5).toString('hex')}`, nick: `user-${i}` };
+      c.session = await wsSession(`${base}&nick=${c.nick}&sid=${c.sid}`);
+      clients.push(c);
+    }
+    await watcher.waitFor((f) => f.type === 'presence' && f.n === 6, 'all six present');
+
+    for (const index of [1, 3, 4]) {
+      const c = clients[index];
+      c.session.close();
+      await new Promise((r) => setTimeout(r, 80 + Math.random() * 250));
+      c.session = await wsSession(`${base}&nick=${c.nick}&sid=${c.sid}`);
+      assert.equal(c.session.welcome.handle, c.nick, 'nickname retained');
+    }
+
+    await new Promise((r) => setTimeout(r, 1200));
+    const last = [...watcher.frames].reverse().find((f) => f.type === 'presence');
+    assert.equal(last.n, 6);
+    const ns = afterFirst(presenceNs(watcher), 6);
+    assert.ok(ns.every((n) => n === 6), `count never dipped during drops: ${presenceNs(watcher)}`);
+
+    clients.forEach((c) => c.session.close());
+    watcher.close();
+  } finally {
+    await srv.stop();
+  }
+});
+
+test('same session id in a second tab takes over; the first is told opened elsewhere', async () => {
+  const srv = await startServer();
+  try {
+    const sid = `tabs${randomBytes(6).toString('hex')}`;
+    const url = `ws://127.0.0.1:${srv.mainPort}/ws?room=lobby&nick=tabs-user&sid=${sid}`;
+    const first = await wsSession(url);
+    assert.equal(first.welcome.handle, 'tabs-user');
+    const second = await wsSession(url);
+
+    await first.waitFor((f) => f.type === 'replaced', 'replaced notice');
+    await first.expectClosed();
+    assert.equal(first.closeCode, 4001, 'first tab closed as opened elsewhere');
+
+    assert.equal(second.welcome.handle, 'tabs-user', 'second tab inherits the nickname');
+    assert.equal(second.welcome.resumed, true);
+    assert.equal(second.welcome.nickStatus, 'resumed');
+
+    const last = [...second.frames].reverse().find((f) => f.type === 'presence');
+    assert.ok(!last || last.n === 1, 'takeover does not change the count');
+    second.close();
+  } finally {
+    await srv.stop();
+  }
+});
+
+test('idle stability: heartbeats keep 3 clients connected with no phantom changes', async () => {
+  const IDLE_MS = Number(process.env.UMBRA_IDLE_MS || 120_000);
+  const srv = await startServer(); // real default ping/grace timings
+  const sessions = [];
+  try {
+    const base = `ws://127.0.0.1:${srv.mainPort}/ws?room=lobby`;
+    for (let i = 0; i < 3; i += 1) {
+      sessions.push(await wsSession(`${base}&nick=idle-${i}`));
+    }
+    await sessions[0].waitFor((f) => f.type === 'presence' && f.n === 3, 'three present');
+
+    await new Promise((r) => setTimeout(r, IDLE_MS));
+
+    for (const s of sessions) {
+      assert.equal(s.ws.readyState, WebSocket.OPEN, 'socket survives idling (heartbeats)');
+    }
+    const last = [...sessions[0].frames].reverse().find((f) => f.type === 'presence');
+    assert.equal(last.n, 3);
+    const ns = afterFirst(presenceNs(sessions[0]), 3);
+    assert.ok(ns.every((n) => n === 3), `no phantom count changes: ${presenceNs(sessions[0])}`);
   } finally {
     for (const s of sessions) s.close();
     await srv.stop();

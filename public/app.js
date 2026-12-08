@@ -385,6 +385,9 @@
     roomKey: null,
     savedColor: null,
     nickPending: false,
+    presenceVersion: -1,
+    replaced: false,
+    lastHeard: 0,
   };
 
   let renderChain = Promise.resolve();
@@ -963,7 +966,7 @@
     } catch {
       // Constructor can throw (e.g. CSP blocking the connection). Show it
       // and retry with backoff rather than blanking.
-      setConn('down', 'disconnected, retrying');
+      setConn('down', 'reconnecting');
       state.retry = Math.min(state.retry + 1, 6);
       state.connectTimer = setTimeout(connect, Math.min(1000 * 2 ** (state.retry - 1), 15000));
       return;
@@ -974,7 +977,7 @@
     // not sit silent on "connecting": surface it and retry via close.
     const openTimer = setTimeout(() => {
       if (state.ws === socket && socket.readyState === WebSocket.CONNECTING) {
-        setConn('down', 'disconnected, retrying');
+        setConn('down', 'reconnecting');
         try {
           socket.close();
         } catch {
@@ -986,7 +989,8 @@
     socket.addEventListener('open', () => {
       clearTimeout(openTimer);
       state.retry = 0;
-      setConn('live', 'live');
+      state.lastHeard = Date.now();
+      setConn('live', 'connected');
       // Verify moderator rights server-side; the token goes nowhere else.
       if (state.modToken) {
         sendOnSocket({ type: 'auth-mod', token: state.modToken });
@@ -994,6 +998,7 @@
     });
 
     socket.addEventListener('message', (event) => {
+      state.lastHeard = Date.now();
       let payload;
       try {
         payload = JSON.parse(event.data);
@@ -1002,14 +1007,27 @@
       }
       if (!payload || typeof payload !== 'object') return;
 
+      if (payload.type === 'replaced') {
+        // Another tab took over this session id.
+        state.replaced = true;
+        setConn('down', 'opened elsewhere');
+        setBanner('this room is now open in another tab \u2014 this tab is disconnected');
+        return;
+      }
+
       if (payload.type === 'welcome') {
         if (payload.handle) setHandle(payload.handle, payload.color);
         if (isLobby && payload.nickStatus) {
-          if (payload.nickStatus === 'ok' || payload.nickStatus === 'random') {
-            // 'random' = server assigned us a nickname on first join. That
-            // assignment IS our joined identity (already in everyone's
-            // presence list, stored by setHandle) — auto-confirm it; the
-            // gate is only for rejected nicknames.
+          if (
+            payload.nickStatus === 'ok' ||
+            payload.nickStatus === 'random' ||
+            payload.nickStatus === 'resumed'
+          ) {
+            // 'random' = server assigned us a nickname on first join,
+            // 'resumed' = a reconnect kept our own nickname. Both are our
+            // joined identity (already in everyone's presence list, stored
+            // by setHandle) — auto-confirm them; the gate is only for
+            // rejected nicknames.
             state.nickPending = false;
             hideNickGate();
           } else {
@@ -1017,6 +1035,9 @@
             showNickGate(payload.nickStatus);
             updateComposerState();
           }
+        }
+        if (Number.isFinite(Number(payload.presenceVersion))) {
+          state.presenceVersion = Number(payload.presenceVersion);
         }
         if (payload.sid) {
           state.sid = payload.sid;
@@ -1047,11 +1068,17 @@
           }
         }
         state.retry = 0;
-        setConn('live', 'live');
+        setConn('live', 'connected');
         return;
       }
 
       if (payload.type === 'presence') {
+        // Idempotent presence: drop out-of-order/older versions.
+        const version = Number(payload.v);
+        if (Number.isFinite(version)) {
+          if (version <= state.presenceVersion) return;
+          state.presenceVersion = version;
+        }
         setPresence(payload.n);
         if (Array.isArray(payload.members)) {
           state.members = payload.members;
@@ -1177,6 +1204,18 @@
     });
 
     socket.addEventListener('close', (event) => {
+      // Stale socket (already replaced by a newer connection): ignore.
+      if (state.ws !== socket) return;
+      state.ws = null;
+
+      // Same session id opened in another tab: that tab took over, this one
+      // stops (no reconnect loop).
+      if (state.replaced || (event && event.code === 4001)) {
+        state.closed = true;
+        setConn('down', 'opened elsewhere');
+        setBanner('this room is now open in another tab \u2014 this tab is disconnected');
+        return;
+      }
       // Moderator removals are final for this tab: no auto-reconnect loop.
       if (event && event.code === 1008) {
         state.closed = true;
@@ -1186,15 +1225,18 @@
         }
         return;
       }
-      setConn('down', 'disconnected, retrying');
+      setConn('down', 'reconnecting');
       if (state.closed) return;
       state.retry = Math.min(state.retry + 1, 6);
-      const delay = Math.min(1000 * 2 ** (state.retry - 1), 15000);
+      // Exponential backoff with jitter (50–100%) so a Tor outage doesn't
+      // make every client reconnect in lockstep.
+      const base = Math.min(1000 * 2 ** (state.retry - 1), 15000);
+      const delay = Math.round(base * (0.5 + Math.random() * 0.5));
       state.connectTimer = setTimeout(connect, delay);
     });
 
     socket.addEventListener('error', () => {
-      setConn('down', 'disconnected, retrying');
+      setConn('down', 'reconnecting');
       try {
         socket.close();
       } catch {
@@ -1385,6 +1427,35 @@
     });
   }
 
+  // --- app-level keepalive + silence watchdog --------------------------------
+  // Tor can half-open a socket: TCP stays "open" but nothing arrives again.
+  // We ping the app every 20s and, if nothing at all is heard for 45s, drop
+  // the socket and reconnect instead of sitting silently dead.
+  setInterval(() => {
+    if (!wsOpen()) {
+      state.lastHeard = Date.now();
+      return;
+    }
+    if (Date.now() - state.lastHeard > 45_000) {
+      const socket = state.ws;
+      try {
+        socket.close();
+      } catch {
+        /* ignore */
+      }
+      // If even the close event is swallowed, force a fresh connection.
+      setTimeout(() => {
+        if (state.ws === socket) {
+          state.ws = null;
+          state.retry = 0;
+          connect();
+        }
+      }, 2000);
+      return;
+    }
+    sendOnSocket({ type: 'keepalive' });
+  }, 20_000);
+
   // --- boot ----------------------------------------------------------------
   (async () => {
     // Fragment wins; otherwise restore this tab's earlier session (survives
@@ -1398,6 +1469,12 @@
     }
     if (stored && typeof stored.sid === 'string') {
       state.sid = stored.sid;
+    }
+    // Session id belongs to the CLIENT: generated once per tab and kept in
+    // sessionStorage (memory fallback if storage is blocked). It is the key
+    // for presence, nickname ownership and reconnect-replaces-old-socket.
+    if (!state.sid) {
+      state.sid = b64u(randomBytes(18));
     }
     fillModField();
     saveStoredSession();
@@ -1430,6 +1507,7 @@
   })();
 
   window.addEventListener('online', () => {
+    state.retry = 0;
     if (!wsOpen()) connect();
   });
 

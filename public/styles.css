@@ -1543,7 +1543,7 @@ body.sidebar-open .menu-btn span:last-child {
   }
 
   .conn {
-    display: none;
+    font-size: 8.5px;
   }
 
   .messages {

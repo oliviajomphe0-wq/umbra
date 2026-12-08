@@ -298,6 +298,7 @@ the token.
 | Capacity limits | 64 concurrent WS participants per room, 500 global WS connections, 500 messages per room, 200 rooms (further creation gets 503), rooms idle >24h evicted, 60 new rooms per minute |
 | Moderation without accounts | Per-room moderator token (32 random bytes) shown once as a `#mod=` fragment link; server stores only its sha256 hash, verifies it in-band over WS/POST, and stamps the MODERATOR badge itself. Client-supplied roles are ignored; the handle `moderator` is reserved. Optional instance admin via `UMBRA_ADMIN_TOKEN_HASH` (unset = off) |
 | Presence abuse | No-JS posters leave presence after two minutes |
+| Session stability | Identity keyed by client session id (never socket): reconnect replaces the old socket and keeps nickname/color/mod state; 15s grace before a leave is broadcast; server ping every 20s, 2 missed pongs terminates; client keepalive + 45s silence watchdog; versioned presence (clients ignore stale versions); jittered reconnect backoff |
 
 ---
 
@@ -442,6 +443,11 @@ npm run test:browser # headless Firefox + Chromium: lobby renders and joins pres
                      # net, and the no-JavaScript path
                      # (needs once: npm i -D playwright && npx playwright install firefox chromium)
 ```
+
+The integration suite also covers session stability: half-open sockets killed by the
+heartbeat, rapid reconnects, five clients with random drops, two-tab takeover, and a 2-minute
+idle run (set `UMBRA_IDLE_MS` to shorten it). Timings are tunable via `UMBRA_PING_MS`,
+`UMBRA_GRACE_MS`, `UMBRA_TTL_MS`, `UMBRA_ROOM_IDLE_MS`, `UMBRA_MAX_ROOMS` and `UMBRA_MAX_WS`.
 
 ---
 
