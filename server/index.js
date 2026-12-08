@@ -1,7 +1,6 @@
 import Fastify from 'fastify';
 import fastifyStatic from '@fastify/static';
 import formbody from '@fastify/formbody';
-import { WebSocketServer } from 'ws';
 import { createHash, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
@@ -9,7 +8,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { landingPage, roomPage, notFoundPage, errorPage, modLinkPage } from './render.js';
-import { uniqueHandle, randomColor, COLORS, isReservedHandle, NICK_RE, isValidNick } from './words.js';
+import { uniqueHandle, COLORS, isReservedHandle, NICK_RE, isValidNick } from './words.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -36,22 +35,24 @@ const ROOM_IDLE_MS = envInt('UMBRA_ROOM_IDLE_MS', TTL_MS);  // evict idle rooms
 const SWEEP_MS = envInt('UMBRA_SWEEP_MS', 60 * 1000);       // sweep every minute
 const MAX_ROOMS = envInt('UMBRA_MAX_ROOMS', 200);
 const MAX_MESSAGES_PER_ROOM = 500;
-const ROOM_CAP = 64;                         // concurrent websocket participants
-const MAX_WS_CONNECTIONS = envInt('UMBRA_MAX_WS', 500); // global socket cap
-const MAX_PLAINTEXT = 2000;                  // characters, plaintext fallback
+const MAX_PLAINTEXT = 2000;                  // characters, plaintext messages
 const MAX_ENVELOPE = 4000;                   // base64url ciphertext length
 const RATE_PER_SEC = 3;
 const RATE_BURST = 6;
 const RATE_STRIKES = 30;
-const MAX_WS_PAYLOAD = 16 * 1024;
 const MAX_CREATES_PER_MIN = 60;
-const PRESENCE_WINDOW_MS = 120 * 1000;       // no-JS posters count as present
-// Session stability: identity is keyed by session id (not socket), a closed
-// socket keeps its member present for a grace period, and dead sockets are
-// detected by heartbeat.
-const PING_MS = envInt('UMBRA_PING_MS', 20 * 1000);       // server ping cadence
-const GRACE_MS = envInt('UMBRA_GRACE_MS', 15 * 1000);     // reconnect grace
-const CLIENT_SILENCE_MS = 45 * 1000;                      // client gives up after silence
+const MAX_WAITERS_PER_ROOM = 256;
+
+// HTTP long-polling transport (the only transport: no WebSocket anywhere).
+const POLL_MS = envInt('UMBRA_POLL_MS', 25 * 1000);        // max hold per poll
+const POLL_RETRY_MS = 1000;                                // client base backoff
+const NOJS_REFRESH_S = envInt('UMBRA_NOJS_REFRESH_S', 20); // meta refresh interval
+
+// Presence is last-seen based: active < 90s, idle < 6h, then gone.
+const ACTIVE_MS = envInt('UMBRA_ACTIVE_MS', 90 * 1000);
+const GONE_MS = envInt('UMBRA_GONE_MS', 6 * 60 * 60 * 1000);
+const COOKIE_MAX_AGE = envInt('UMBRA_COOKIE_MAX_AGE', 24 * 60 * 60);
+
 const SLUG_RE = /^[a-z0-9]{12}$/;
 const HANDLE_RE = /^[a-z]{2,16}(?:-[a-z]{2,16}){1,2}$/;
 const SLUG_ALPHABET = 'abcdefghjkmnpqrstuvwxyz23456789';
@@ -59,35 +60,48 @@ const SLUG_ALPHABET = 'abcdefghjkmnpqrstuvwxyz23456789';
 // special-cased (never generated randomly, cannot be created or closed).
 const LOBBY_SLUG = 'lobby';
 const MOD_TOKEN_RE = /^[A-Za-z0-9_-]{43}$/; // 32 bytes, base64url, unpadded
-const SID_RE = /^[A-Za-z0-9_-]{8,64}$/;     // per-connection session id
+const SID_RE = /^[A-Za-z0-9_-]{8,64}$/;     // session token
+const CID_RE = /^[A-Za-z0-9_-]{8,64}$/;     // client-generated message id
 const MAX_NOTICE_CHARS = 500;
+const COOKIE_NAME = 'umbra_sid';
 // Optional instance admin: sha256 hex (or base64url) of an operator-chosen
 // token. Grants moderator rights in every room. Off when unset.
 const ADMIN_TOKEN_HASH = (process.env.UMBRA_ADMIN_TOKEN_HASH || '').trim();
+// Test-only fake clock (loopback health port, off unless enabled).
+const TEST_CLOCK = process.env.UMBRA_TEST_CLOCK === '1';
+
+// ---------------------------------------------------------------------------
+// Clock (real time, plus a test-only offset for time-travel tests)
+// ---------------------------------------------------------------------------
+let clockOffset = 0;
+function now() {
+  return Date.now() + clockOffset;
+}
 
 // ---------------------------------------------------------------------------
 // State (memory only; a restart wipes everything)
 // ---------------------------------------------------------------------------
 /** @type {Map<string, Room>} */
 const rooms = new Map();
-const startedAt = Date.now();
-let totalWsConnections = 0;
+const startedAt = now();
 
 function createRoom(slug, modHash = null, kind = 'private') {
   const room = {
     slug,
     kind, // 'private' (encrypted, invite-based) | 'lobby' (public plaintext)
-    createdAt: Date.now(),
-    lastActivity: Date.now(),
-    messages: [],
-    // Durable per-room identity keyed by client session id (never by
-    // socket): survives Tor dropping/reopening connections.
-    sessions: new Map(), // sid -> { sid, handle, color, isMod, muted, ws, lastSeen, graceTimer }
-    presenceVersion: 0,
+    createdAt: now(),
+    lastActivity: now(),
+    messages: [],   // { id (monotonic), cid, handle, color, kind, ..., mod, ts }
+    seq: 0,         // last message id
+    byCid: new Map(), // client message id -> message id (idempotent sends)
+    sessions: new Map(), // sid -> { sid, handle, color, isMod, muted, lastSeen, tokens, lastRefill }
+    waiters: new Set(),  // held long-poll requests
+    stateVersion: 0,     // bumps on presence/nick/mod/lock/notice changes
+    clearCount: 0,       // increments when a moderator clears history
     handles: new Set(),
     posters: new Map(), // handle -> { ts, color, mod } (no-JS posters)
     // Moderation state. Only the sha256 hash of the room's moderator token
-    // is ever stored — never the token itself.
+    // is ever stored.
     modHash,
     locked: false,
     notice: '',
@@ -120,9 +134,8 @@ function privateRoomCount() {
   return n;
 }
 
-// A free random nickname for the lobby, avoiding live clients and posters.
+// A free random nickname for the lobby, avoiding present sessions and posters.
 function lobbyRandomNick(room) {
-  freshPosters(room);
   const taken = new Set([...room.handles, ...room.posters.keys()]);
   return uniqueHandle(taken);
 }
@@ -196,73 +209,81 @@ function parseCookies(header) {
   return out;
 }
 
-function freshPosters(room) {
-  const cutoff = Date.now() - PRESENCE_WINDOW_MS;
-  let n = 0;
-  for (const [handle, poster] of room.posters) {
-    const ts = typeof poster === 'number' ? poster : poster?.ts;
-    if (!Number.isFinite(ts) || ts < cutoff) room.posters.delete(handle);
-    else n += 1;
-  }
-  return n;
+function sanitizePlain(input) {
+  if (typeof input !== 'string') return null;
+  const text = input.replace(/\r\n/g, '\n').replace(/\u0000/g, '').trim();
+  if (!text || text.length > MAX_PLAINTEXT) return null;
+  return text;
 }
 
-function presenceOf(room) {
-  return presentMembers(room).length;
+// ---------------------------------------------------------------------------
+// Presence: last-seen timestamps, never connection state
+// ---------------------------------------------------------------------------
+function presenceState(lastSeen, t = now()) {
+  const age = t - lastSeen;
+  if (age < ACTIVE_MS) return 'active';
+  if (age < GONE_MS) return 'idle';
+  return 'gone';
 }
 
-// One entry per unique member: sessions (deduped by session id, including
-// those in their reconnect grace period) plus no-JS posters whose handle is
-// not already a live session. Never double-counts a handle.
-function presentMembers(room) {
-  freshPosters(room);
+// Every unique member with its presence state. Sessions are keyed by session
+// token; no-JS posters by handle. Handles are deduped.
+function presentMembers(room, { includeSid = false } = {}) {
+  const t = now();
   const members = [];
   const seen = new Set();
   for (const session of room.sessions.values()) {
-    if (seen.has(session.handle)) continue;
+    const s = presenceState(session.lastSeen, t);
+    if (s === 'gone' || !session.handle || seen.has(session.handle)) continue;
     seen.add(session.handle);
     members.push({
       handle: session.handle,
       color: session.color,
       mod: session.isMod === true,
-      sid: session.sid,
-      connected: Boolean(session.ws),
+      state: s,
       muted: session.muted === true,
-      kind: 'ws',
+      kind: 'session',
+      ...(includeSid ? { sid: session.sid } : {}),
     });
   }
   for (const [handle, poster] of room.posters) {
+    const s = presenceState(poster?.ts ?? 0, t);
+    if (s === 'gone') {
+      room.posters.delete(handle);
+      continue;
+    }
     if (seen.has(handle)) continue;
     seen.add(handle);
     members.push({
       handle,
       color: poster?.color ?? 0,
       mod: poster?.mod === true,
-      sid: null,
-      connected: true,
+      state: s,
       muted: room.mutedHandles.has(handle),
       kind: 'plain',
+      ...(includeSid ? { sid: null } : {}),
     });
   }
   return members;
 }
 
-// Public member list (safe for everyone): handles, colors, moderator flags.
-// Session ids are deliberately excluded — those go only to moderators.
+function presenceOf(room) {
+  // Present = active + idle (gone is excluded).
+  return presentMembers(room).length;
+}
+
 function publicMembers(room) {
   return presentMembers(room).map((m) => ({
     handle: m.handle,
     color: m.color,
     mod: m.mod,
-    connected: m.connected,
+    state: m.state,
     kind: m.kind,
   }));
 }
 
-// Moderator-only member list: adds the session id needed to kick/ban/mute a
-// specific member, plus mute state.
 function modMembers(room) {
-  return presentMembers(room);
+  return presentMembers(room, { includeSid: true });
 }
 
 function roomSummaries() {
@@ -344,10 +365,9 @@ await app.register(fastifyStatic, {
 function originAllowed(req) {
   const origin = req.headers.origin;
   // No Origin header, or "null": normal for same-origin form posts without
-  // JavaScript (and for some Tor Browser configurations). There is no
-  // ambient authority to ride here: anonymous posts carry no credentials,
-  // and the only cookie (the no-JS moderator session) is SameSite=Strict,
-  // so a cross-site request never receives it.
+  // JavaScript (and some Tor Browser configurations). There is no ambient
+  // authority to ride: anonymous posts carry no credentials, and the session
+  // cookie is SameSite=Strict, so a cross-site request never receives it.
   if (!origin || origin === 'null') return true;
   try {
     return new URL(origin).host === req.headers.host;
@@ -356,14 +376,167 @@ function originAllowed(req) {
   }
 }
 
-function sanitizePlain(input) {
-  if (typeof input !== 'string') return null;
-  const text = input.replace(/\r\n/g, '\n').replace(/\u0000/g, '').trim();
-  if (!text || text.length > MAX_PLAINTEXT) return null;
-  return text;
+// ---------------------------------------------------------------------------
+// Sessions: a random token in an HttpOnly SameSite=Strict cookie scoped to the
+// room path (sessionStorage `sid` param as fallback when cookies are blocked).
+// The token owns nickname, color, moderator state, mute and ban. Nothing is
+// tied to a TCP connection, so dropped requests cannot change identity.
+// ---------------------------------------------------------------------------
+function cookieHeader(room, token) {
+  return `${COOKIE_NAME}=${token}; HttpOnly; Path=/r/${room.slug}; Max-Age=${COOKIE_MAX_AGE}; SameSite=Strict`;
 }
 
-// --- pages ------------------------------------------------------------------
+function requestToken(req) {
+  const fromCookie = parseCookies(req.headers.cookie)[COOKIE_NAME];
+  if (fromCookie && SID_RE.test(fromCookie)) return fromCookie;
+  const fromQuery = typeof req.query?.sid === 'string' ? req.query.sid : '';
+  if (fromQuery && SID_RE.test(fromQuery)) return fromQuery;
+  return null;
+}
+
+// Resolve (or create) the caller's session. Returns { banned } for a banned
+// token, otherwise { session, token, minted }.
+function ensureSession(req, reply, room, { touch = true } = {}) {
+  let token = requestToken(req);
+  let minted = false;
+  if (!token) {
+    token = randomBytes(24).toString('base64url');
+    minted = true;
+  }
+  if (room.bannedSids.has(token)) return { banned: true, token };
+
+  let session = room.sessions.get(token);
+  if (!session) {
+    session = {
+      sid: token,
+      handle: null,
+      color: null,
+      isMod: false,
+      muted: false,
+      lastSeen: now(),
+      tokens: RATE_BURST,
+      lastRefill: now(),
+    };
+    room.sessions.set(token, session);
+  }
+  if (touch) session.lastSeen = now();
+  if (minted) reply.header('set-cookie', cookieHeader(room, token));
+  return { session, token, minted };
+}
+
+function sessionColor(session, wantColor) {
+  if (session.color != null) return session.color;
+  const n = Number(wantColor);
+  session.color = Number.isInteger(n) && n >= 0 && n < COLORS ? n : randomInt(COLORS);
+  return session.color;
+}
+
+// Assign or keep the display handle for a session. "Name taken" only applies
+// to a DIFFERENT session token (or a no-JS poster).
+function assignHandle(room, session, requested, wantColor) {
+  sessionColor(session, wantColor);
+  if (session.handle) {
+    return { status: 'resumed', handle: session.handle };
+  }
+
+  if (room.kind === 'lobby') {
+    if (requested) {
+      if (isReservedHandle(requested)) return { status: 'reserved', handle: lobbyRandomNick(room) };
+      if (!NICK_RE.test(requested)) return { status: 'invalid', handle: lobbyRandomNick(room) };
+      if (room.handles.has(requested) || room.posters.has(requested)) {
+        return { status: 'taken', handle: lobbyRandomNick(room) };
+      }
+      session.handle = requested;
+      room.handles.add(requested);
+      return { status: 'ok', handle: requested };
+    }
+    session.handle = lobbyRandomNick(room);
+    room.handles.add(session.handle);
+    return { status: 'random', handle: session.handle };
+  }
+
+  if (HANDLE_RE.test(requested) && !isReservedHandle(requested) && !room.handles.has(requested)) {
+    session.handle = requested;
+  } else {
+    session.handle = uniqueHandle(room.handles);
+  }
+  room.handles.add(session.handle);
+  return { status: 'ok', handle: session.handle };
+}
+
+// --- room state notifications ----------------------------------------------
+function bumpState(room) {
+  room.stateVersion += 1;
+  wakeWaiters(room);
+}
+
+function wakeWaiters(room) {
+  if (!room.waiters.size) return;
+  for (const waiter of [...room.waiters]) {
+    room.waiters.delete(waiter);
+    waiter.finish();
+  }
+}
+
+function publicMessage(m) {
+  const base = {
+    id: m.id,
+    handle: m.handle,
+    color: m.color,
+    kind: m.kind,
+    mod: m.mod === true,
+    ts: m.ts,
+  };
+  if (m.kind === 'enc') return { ...base, iv: m.iv, ct: m.ct };
+  if (m.kind === 'plain') return { ...base, text: m.text };
+  return base; // removed tombstone
+}
+
+function buildPoll(room, sinceRaw, session, sinceVersion) {
+  const since = Number.parseInt(String(sinceRaw ?? ''), 10);
+  const validSince = Number.isInteger(since) && since >= 0;
+
+  const messages = [];
+  const removed = [];
+  for (const m of room.messages) {
+    if (!validSince || m.id > since) {
+      messages.push(publicMessage(m));
+    } else if (m.kind === 'removed') {
+      // Clients that already got this message need to learn it was removed.
+      removed.push(m.id);
+    }
+  }
+
+  const version = Number(sinceVersion);
+  const payload = {
+    ok: true,
+    sid: session.sid,
+    v: room.stateVersion,
+    cursor: room.seq,
+    messages: messages.slice(-200),
+    removed,
+    cleared: room.clearCount,
+    presence: { n: presenceOf(room), members: publicMembers(room) },
+    you: {
+      handle: session.handle,
+      color: session.color,
+      mod: session.isMod === true,
+      muted: session.muted === true,
+    },
+    locked: room.locked === true,
+    notice: room.notice,
+    hasNews:
+      messages.length > 0 ||
+      !Number.isFinite(version) ||
+      version !== room.stateVersion,
+  };
+  if (session.isMod) payload.modMembers = modMembers(room);
+  return payload;
+}
+
+// ---------------------------------------------------------------------------
+// Pages
+// ---------------------------------------------------------------------------
 // Opening the onion address lands you in the public lobby by default. The
 // landing page lives at /welcome (sidebar brand links there).
 app.get('/', async (_req, reply) => {
@@ -383,31 +556,29 @@ app.get('/r/:slug', async (req, reply) => {
     return notFoundPage({ onion, rooms: roomSummaries() });
   }
 
-  // No cookies: the JS-off fallback carries its handle in the refresh URL so
-  // identity survives reloads without any storage on the client. In the
-  // lobby the handle is a chosen nickname (same validation as WS set-nick);
-  // in private rooms it is the server-assigned adjective-noun handle.
+  const resolved = ensureSession(req, reply, room);
+  if (resolved.banned) {
+    reply.code(403).type('text/html; charset=utf-8');
+    return errorPage({
+      onion,
+      rooms: roomSummaries(),
+      status: 403,
+      message: 'You are banned from this room.',
+    });
+  }
+  const { session } = resolved;
+
+  // No-JS identity: the handle travels in the refresh URL (?h=&c=) so it
+  // survives reloads without any storage. JS clients use the session cookie.
   const queryHandle = typeof req.query?.h === 'string' ? req.query.h : '';
   const queryColor = Number(req.query?.c);
-  let handle;
-  if (room.kind === 'lobby') {
-    freshPosters(room);
-    handle =
-      isValidNick(queryHandle) &&
-      !room.handles.has(queryHandle) &&
-      !room.posters.has(queryHandle)
-        ? queryHandle
-        : lobbyRandomNick(room);
-  } else {
-    handle =
-      HANDLE_RE.test(queryHandle) && !isReservedHandle(queryHandle)
-        ? queryHandle
-        : uniqueHandle(room.handles);
+  if (!session.handle) {
+    const requested = queryHandle || '';
+    const assigned = assignHandle(room, session, requested, queryColor);
+    if (assigned.status !== 'resumed') bumpState(room);
   }
-  const color =
-    Number.isInteger(queryColor) && queryColor >= 0 && queryColor < COLORS
-      ? queryColor
-      : randomColor();
+  const handle = session.handle;
+  const color = sessionColor(session, queryColor);
 
   reply.type('text/html; charset=utf-8');
   return roomPage({
@@ -421,17 +592,21 @@ app.get('/r/:slug', async (req, reply) => {
     notice: room.notice,
     locked: room.locked === true,
     kind: room.kind,
+    refreshSeconds: NOJS_REFRESH_S,
+    isMod: session.isMod === true,
   });
 });
 
-// --- room creation ----------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Room creation
+// ---------------------------------------------------------------------------
 let createWindow = Date.now();
 let createCount = 0;
 
 function allowCreate() {
-  const now = Date.now();
-  if (now - createWindow > 60_000) {
-    createWindow = now;
+  const nowMs = Date.now();
+  if (nowMs - createWindow > 60_000) {
+    createWindow = nowMs;
     createCount = 0;
   }
   if (createCount >= MAX_CREATES_PER_MIN) return false;
@@ -441,13 +616,21 @@ function allowCreate() {
 
 app.post('/rooms', async (req, reply) => {
   if (!originAllowed(req)) return reply.code(403).send();
-  if (!allowCreate()) return reply.code(429).type('text/html; charset=utf-8').send(errorPage({ onion, rooms: roomSummaries(), status: 429 }));
+  if (!allowCreate()) {
+    return reply
+      .code(429)
+      .type('text/html; charset=utf-8')
+      .send(errorPage({ onion, rooms: roomSummaries(), status: 429 }));
+  }
 
   const requested = typeof req.body?.slug === 'string' ? req.body.slug.toLowerCase() : '';
-  const slug = validSlug(requested) ? requested : randomSlug();
+  const slug = validSlug(requested) && requested !== LOBBY_SLUG ? requested : randomSlug();
 
   if (!rooms.has(slug) && privateRoomCount() >= MAX_ROOMS) {
-    return reply.code(503).type('text/html; charset=utf-8').send(errorPage({ onion, rooms: roomSummaries(), status: 503 }));
+    return reply
+      .code(503)
+      .type('text/html; charset=utf-8')
+      .send(errorPage({ onion, rooms: roomSummaries(), status: 503 }));
   }
 
   if (rooms.has(slug)) {
@@ -467,7 +650,9 @@ app.post('/api/rooms', async (req, reply) => {
   if (!allowCreate()) return reply.code(429).send({ error: 'slow down' });
 
   const requested = typeof req.body?.slug === 'string' ? req.body.slug.toLowerCase() : '';
-  if (!validSlug(requested)) return reply.code(400).send({ error: 'slug' });
+  if (!validSlug(requested) || requested === LOBBY_SLUG) {
+    return reply.code(400).send({ error: 'slug' });
+  }
   if (rooms.has(requested)) return reply.code(409).send({ error: 'taken' });
   if (privateRoomCount() >= MAX_ROOMS) return reply.code(503).send({ error: 'capacity' });
 
@@ -478,17 +663,101 @@ app.post('/api/rooms', async (req, reply) => {
   return reply.code(201).send({ slug: requested, modToken });
 });
 
-// --- plain POST fallback (JS disabled / Safest mode) ------------------------
-// Every rejection renders a visible HTML error page: an empty-bodied 4xx in a
-// browser navigation is a blank white screen (and that is exactly how a no-JS
-// user "disappears" without ever reaching presence).
-function postError(reply, status, message) {
-  reply.code(status).type('text/html; charset=utf-8');
-  return errorPage({ onion, rooms: roomSummaries(), status, message });
+// ---------------------------------------------------------------------------
+// Long-poll endpoint: the primary transport
+// ---------------------------------------------------------------------------
+app.get('/r/:slug/poll', async (req, reply) => {
+  const { slug } = req.params;
+  const room = validSlug(slug) ? rooms.get(slug) : null;
+  if (!room) return reply.code(404).send({ ok: false, error: 'no room' });
+
+  // Touching here refreshes presence; a failed/aborted request that never
+  // reaches this handler changes nothing, and nothing is tied to a socket.
+  const resolved = ensureSession(req, reply, room);
+  if (resolved.banned) return reply.code(403).send({ ok: false, error: 'banned' });
+  const { session } = resolved;
+
+  if (!session.handle) {
+    const requested =
+      typeof req.query?.nick === 'string'
+        ? req.query.nick
+        : typeof req.query?.h === 'string'
+          ? req.query.h
+          : '';
+    assignHandle(room, session, requested, req.query?.c);
+  }
+  const since = req.query?.since ?? '';
+  const version = req.query?.v ?? '';
+
+  const immediate = buildPoll(room, since, session, version);
+  if (immediate.hasNews || room.waiters.size >= MAX_WAITERS_PER_ROOM) {
+    delete immediate.hasNews;
+    return reply.send(immediate);
+  }
+
+  // Hold the request until something happens (message, presence, mod action)
+  // or the timeout expires. Each waiter re-builds its own snapshot, so every
+  // client gets exactly what it has not seen yet. A dropped request (Tor or
+  // client abort) releases its waiter immediately and changes nothing else.
+  return await new Promise((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      reply.raw.removeListener('close', onAbort);
+      const payload = buildPoll(room, since, session, version);
+      delete payload.hasNews;
+      resolve(payload);
+    };
+    const onAbort = () => {
+      room.waiters.delete(waiter);
+      finish();
+    };
+    const timer = setTimeout(() => {
+      room.waiters.delete(waiter);
+      finish();
+    }, POLL_MS);
+    timer.unref?.();
+    const waiter = { session, since, version, finish };
+    reply.raw.on('close', onAbort);
+    room.waiters.add(waiter);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Send endpoint (JSON for the JS client, urlencoded for the no-JS page).
+// Idempotent: a repeated client message id returns the original message id.
+// ---------------------------------------------------------------------------
+function refillSession(session) {
+  const t = now();
+  const elapsed = (t - session.lastRefill) / 1000;
+  session.tokens = Math.min(RATE_BURST, session.tokens + elapsed * RATE_PER_SEC);
+  session.lastRefill = t;
+  if (session.tokens < 1) return false;
+  session.tokens -= 1;
+  return true;
 }
 
-app.post('/r/:slug/post', async (req, reply) => {
-  if (!originAllowed(req)) return postError(reply, 403, 'Request rejected.');
+function acceptEnvelope(input) {
+  if (!input || typeof input !== 'object') return null;
+  if (input.k === 'aes-gcm') {
+    const iv = String(input.iv || '');
+    const ct = String(input.ct || '');
+    if (!/^[A-Za-z0-9_-]{16}$/.test(iv)) return null;
+    if (ct.length < 8 || ct.length > MAX_ENVELOPE || !/^[A-Za-z0-9_-]+$/.test(ct)) return null;
+    return { kind: 'enc', iv, ct };
+  }
+  if (typeof input.p === 'string') {
+    const text = sanitizePlain(input.p);
+    if (!text) return null;
+    return { kind: 'plain', text };
+  }
+  return null;
+}
+
+async function handleSend(req, reply) {
+  if (!originAllowed(req)) return reply.code(403).send({ ok: false, error: 'origin' });
 
   const { slug } = req.params;
   const room = validSlug(slug) ? rooms.get(slug) : null;
@@ -497,102 +766,287 @@ app.post('/r/:slug/post', async (req, reply) => {
     return notFoundPage({ onion, rooms: roomSummaries() });
   }
 
-  const handle = formField(req.body?.handle);
-  const colorRaw = Number(formField(req.body?.color));
-  const color = Number.isInteger(colorRaw) && colorRaw >= 0 && colorRaw < COLORS ? colorRaw : 0;
-  const text = sanitizePlain(req.body?.text);
-  // Separate POST field carrying the moderator token (noscript-visible
-  // password input; the JS client also fills a hidden copy for its own
-  // form submissions). Verified server-side exactly like the WS auth —
-  // a supplied-but-invalid token rejects the post rather than silently
-  // posting unbadged.
-  const modToken = formField(req.body?.modtoken);
+  const resolved = ensureSession(req, reply, room);
+  if (resolved.banned) {
+    return reply.code(403).send({ ok: false, error: 'banned' });
+  }
+  const { session } = resolved;
 
-  // Private rooms are encrypted-only: plaintext posts are rejected here,
-  // always. The lobby is the public plaintext space; the no-JS fallback
-  // can therefore never leak an unencrypted message into an invite room.
-  if (room.kind !== 'lobby') {
-    return postError(
-      reply,
-      403,
-      'Private rooms only accept encrypted messages, which need JavaScript. The public lobby (/r/lobby) is plaintext and works without it.',
-    );
+  if (!session.handle) {
+    assignHandle(room, session, formField(req.body?.handle), req.body?.color);
+  } else if (room.kind === 'lobby' && !/application\/json/.test(String(req.headers['content-type'] || ''))) {
+    // The no-JS composer's nickname field renames this same session (never a
+    // takeover): taken only applies to a DIFFERENT session token or poster.
+    // JSON clients rename via /nick only, so forged fields in a send body
+    // stay inert.
+    const requested = formField(req.body?.handle);
+    if (requested && requested !== session.handle) {
+      const taken =
+        [...room.sessions.values()].some((s) => s !== session && s.handle === requested) ||
+        room.posters.has(requested);
+      if (isReservedHandle(requested) || !NICK_RE.test(requested) || taken) {
+        return reply.code(400).send({ ok: false, error: 'nickname not available' });
+      }
+      room.handles.delete(session.handle);
+      session.handle = requested;
+      room.handles.add(requested);
+      bumpState(room);
+    }
   }
 
-  freshPosters(room);
-  if (!isValidNick(handle)) {
-    return postError(
-      reply,
-      400,
-      'Nickname must be 2\u201320 characters: letters, numbers, dash or underscore (and not a reserved name).',
-    );
+  if (session.muted) return reply.code(403).send({ ok: false, error: 'muted' });
+  if (room.locked && !session.isMod) {
+    return reply.code(403).send({ ok: false, error: 'room locked' });
   }
-  if (room.handles.has(handle)) {
-    return postError(reply, 400, 'That nickname is already in use here \u2014 pick another.');
+  if (!refillSession(session)) {
+    return reply.code(429).send({ ok: false, error: 'slow down' });
   }
-  if (!text) return postError(reply, 400, 'Message is empty or longer than 2,000 characters.');
 
-  let isMod = false;
+  // Idempotency: a retried request with the same client id never duplicates.
+  const cid = formField(req.body?.cid);
+  if (cid && CID_RE.test(cid) && room.byCid.has(cid)) {
+    return reply.send({ ok: true, id: room.byCid.get(cid), duplicate: true });
+  }
+
+  // Envelope: JSON clients send `m` ({k,iv,ct} or {p}); no-JS forms send text.
+  let envelope = acceptEnvelope(req.body?.m);
+  if (!envelope && typeof req.body?.text === 'string') {
+    envelope = acceptEnvelope({ p: req.body.text });
+  }
+  if (!envelope) return reply.code(400).send({ ok: false, error: 'invalid message' });
+
+  // Kind enforcement: private rooms are ciphertext-only, the lobby is
+  // plaintext-only.
+  if (room.kind === 'lobby' && envelope.kind === 'enc') {
+    return reply.code(400).send({ ok: false, error: 'lobby is plaintext only' });
+  }
+  if (room.kind !== 'lobby' && envelope.kind === 'plain') {
+    return reply
+      .code(403)
+      .send({ ok: false, error: 'private rooms only accept encrypted messages' });
+  }
+
+  // Optional moderator token on the post: verifies, badges the message and
+  // (for no-JS) mints the room-scoped moderator session cookie.
+  let isMod = session.isMod;
   let mintModSession = false;
+  const modToken = formField(req.body?.modtoken);
   if (modToken) {
     if (!verifyModToken(room, modToken)) {
-      return postError(reply, 403, 'Moderator token was not accepted for this room.');
+      return reply.code(403).send({ ok: false, error: 'moderator token rejected' });
     }
+    session.isMod = true;
     isMod = true;
     mintModSession = true;
-  } else {
-    // No-JS moderator session cookie (see below): a random id minted at
-    // token-proof time, recognized server-side from memory only. The raw
-    // moderator token is never placed in this cookie or in any URL.
-    const presented = parseCookies(req.headers.cookie).umbra_mod || '';
-    if (/^[A-Za-z0-9_-]{43}$/.test(presented) && room.modSessions.has(presented)) {
-      isMod = true;
-    }
   }
 
-  if (room.bannedHandles.has(handle) || room.kickedHandles.has(handle)) {
-    return postError(reply, 403, 'You were removed from this room by the moderator.');
-  }
-  if (!isMod && room.mutedHandles.has(handle)) {
-    return postError(reply, 403, 'You are muted in this room.');
-  }
-  if (!isMod && room.locked) {
-    return postError(reply, 403, 'This room is locked \u2014 only the moderator can post.');
-  }
-
+  room.seq += 1;
   const message = {
-    id: randomBytes(8).toString('base64url'),
-    handle,
-    color,
-    kind: 'plain',
-    text,
-    // Server-stamped only, after verification above. Never client-supplied.
-    mod: isMod,
-    ts: Date.now(),
+    id: room.seq,
+    cid: cid || null,
+    handle: session.handle,
+    color: session.color,
+    ...envelope,
+    // Server-stamped from the verified session state only.
+    mod: isMod === true,
+    ts: now(),
   };
-  storeMessage(room, message);
-  room.posters.set(handle, { ts: message.ts, color, mod: isMod });
-  broadcast(room, { type: 'message', message });
-  broadcastPresence(room);
+  room.messages.push(message);
+  room.lastActivity = message.ts;
+  if (cid) room.byCid.set(cid, message.id);
+  if (room.messages.length > MAX_MESSAGES_PER_ROOM) {
+    room.messages.splice(0, room.messages.length - MAX_MESSAGES_PER_ROOM);
+  }
+  room.handles.add(session.handle);
+  if (room.kind === 'lobby' && session.handle) room.posters.delete(session.handle);
+  wakeWaiters(room);
 
-  const redirect = reply
-    .code(303)
-    .header('location', `/r/${slug}?h=${encodeURIComponent(handle)}&c=${color}`);
   if (mintModSession) {
     const sessionId = randomBytes(32).toString('base64url');
     room.modSessions.add(sessionId);
-    // Room-scoped, HttpOnly, 24h. Deliberately no Secure attribute: this
-    // service is onion-only (http://*.onion is a secure context in Tor
-    // Browser) and Secure cookies can be dropped on http localhost dev.
-    redirect.header(
-      'set-cookie',
-      `umbra_mod=${sessionId}; HttpOnly; Path=/r/${slug}; Max-Age=86400; SameSite=Strict`,
-    );
+    reply.header('set-cookie', `umbra_mod=${sessionId}; HttpOnly; Path=/r/${room.slug}; Max-Age=86400; SameSite=Strict`);
   }
-  return redirect.send();
+
+  const wantsHtml =
+    !/application\/json/.test(String(req.headers['content-type'] || '')) &&
+    typeof req.body === 'object' &&
+    req.body !== null &&
+    typeof req.body.text === 'string';
+  if (wantsHtml) {
+    return reply
+      .code(303)
+      .header('location', `/r/${room.slug}?h=${encodeURIComponent(session.handle)}&c=${session.color}`)
+      .send();
+  }
+  return reply.send({ ok: true, id: message.id });
+}
+
+app.post('/r/:slug/send', handleSend);
+app.post('/r/:slug/post', handleSend); // legacy alias for the no-JS form
+
+// ---------------------------------------------------------------------------
+// Nickname change (lobby)
+// ---------------------------------------------------------------------------
+app.post('/r/:slug/nick', async (req, reply) => {
+  if (!originAllowed(req)) return reply.code(403).send({ ok: false, error: 'origin' });
+  const room = validSlug(req.params.slug) ? rooms.get(req.params.slug) : null;
+  if (!room) return reply.code(404).send({ ok: false, error: 'no room' });
+  if (room.kind !== 'lobby') {
+    return reply.code(400).send({ ok: false, error: 'private rooms assign handles' });
+  }
+
+  const resolved = ensureSession(req, reply, room);
+  if (resolved.banned) return reply.code(403).send({ ok: false, error: 'banned' });
+  const { session } = resolved;
+
+  const nick = formField(req.body?.nick);
+  let next;
+  if (!nick) {
+    next = lobbyRandomNick(room);
+  } else if (isReservedHandle(nick)) {
+    return reply.send({ ok: false, error: 'reserved' });
+  } else if (!NICK_RE.test(nick)) {
+    return reply.send({ ok: false, error: 'invalid' });
+  } else {
+    // "Taken" applies only to a DIFFERENT session token (or a poster).
+    const taken =
+      [...room.sessions.values()].some((s) => s !== session && s.handle === nick) ||
+      room.posters.has(nick);
+    if (taken) return reply.send({ ok: false, error: 'taken' });
+    next = nick;
+  }
+
+  if (next !== session.handle) {
+    room.handles.delete(session.handle);
+    session.handle = next;
+    room.handles.add(next);
+  }
+  bumpState(room);
+  return reply.send({ ok: true, handle: session.handle, color: session.color });
 });
 
-// --- circuit ----------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Moderator actions: POST, authorized by the moderator token, applied to
+// session tokens. Clients learn the result from their next poll.
+// ---------------------------------------------------------------------------
+function resolveTarget(room, body) {
+  const sid = formField(body?.sid);
+  const handle = formField(body?.handle);
+  let session = sid ? room.sessions.get(sid) : null;
+  if (!session && handle) {
+    for (const candidate of room.sessions.values()) {
+      if (candidate.handle === handle) {
+        session = candidate;
+        break;
+      }
+    }
+  }
+  return { session: session || null, sid: sid || session?.sid || '', handle: handle || session?.handle || '' };
+}
+
+app.post('/r/:slug/mod', async (req, reply) => {
+  if (!originAllowed(req)) return reply.code(403).send({ ok: false, error: 'origin' });
+  const room = validSlug(req.params.slug) ? rooms.get(req.params.slug) : null;
+  if (!room) return reply.code(404).send({ ok: false, error: 'no room' });
+
+  // Authorization is the moderator token alone (room token or instance admin
+  // token) — never a client-supplied role field.
+  const token = formField(req.body?.token) || formField(req.headers['x-umbra-mod']);
+  if (!verifyModToken(room, token)) {
+    return reply.code(403).send({ ok: false, error: 'forbidden' });
+  }
+
+  // Mark the caller's own session as moderator (badge/toolbar in next poll).
+  const resolved = ensureSession(req, reply, room, { touch: false });
+  if (resolved.session) resolved.session.isMod = true;
+
+  const action = formField(req.body?.action);
+  const target = resolveTarget(room, req.body);
+
+  switch (action) {
+    case 'delete': {
+      // JSON clients send a number; form clients send a string.
+      const id = Number.parseInt(String(req.body?.id ?? ''), 10);
+      const index = room.messages.findIndex((m) => m.id === id && m.kind !== 'removed');
+      if (index >= 0) {
+        const old = room.messages[index];
+        room.messages[index] = {
+          id: old.id,
+          handle: old.handle,
+          color: old.color,
+          kind: 'removed',
+          mod: false,
+          ts: old.ts,
+        };
+      }
+      break;
+    }
+    case 'clear':
+      room.messages = [];
+      room.clearCount += 1;
+      break;
+    case 'lock':
+      room.locked = req.body?.locked === true || formField(req.body?.locked) === 'true';
+      break;
+    case 'notice':
+      room.notice = String(formField(req.body?.text) || '').slice(0, MAX_NOTICE_CHARS);
+      break;
+    case 'mute':
+    case 'unmute':
+      if (target.session) {
+        target.session.muted = action === 'mute';
+      } else if (target.handle) {
+        if (action === 'mute') room.mutedHandles.add(target.handle);
+        else room.mutedHandles.delete(target.handle);
+      }
+      break;
+    case 'kick':
+      if (target.session) {
+        room.sessions.delete(target.session.sid);
+        room.handles.delete(target.session.handle);
+      } else if (target.handle) {
+        room.kickedHandles.add(target.handle);
+        room.posters.delete(target.handle);
+      }
+      break;
+    case 'ban':
+      if (target.session) {
+        room.bannedSids.add(target.session.sid);
+        room.bannedHandles.add(target.session.handle);
+        room.sessions.delete(target.session.sid);
+        room.handles.delete(target.session.handle);
+      } else if (target.handle) {
+        room.bannedHandles.add(target.handle);
+        room.posters.delete(target.handle);
+      }
+      break;
+    case 'close':
+      if (room.kind === 'lobby') {
+        return reply.send({ ok: false, error: 'the lobby cannot be closed' });
+      }
+      destroyRoom(room);
+      return reply.send({ ok: true });
+    default:
+      return reply.code(400).send({ ok: false, error: 'unknown action' });
+  }
+
+  bumpState(room);
+  return reply.send({ ok: true });
+});
+
+function destroyRoom(room) {
+  rooms.delete(room.slug);
+  for (const waiter of [...room.waiters]) {
+    room.waiters.delete(waiter);
+    waiter.finish();
+  }
+  room.sessions.clear();
+  room.handles.clear();
+}
+
+// ---------------------------------------------------------------------------
+// Circuit
+// ---------------------------------------------------------------------------
 app.get('/api/circuit', async (_req, reply) => {
   if (!onion) await readOnion();
   return reply.send({ address: onion });
@@ -614,695 +1068,38 @@ app.setErrorHandler((err, _req, reply) => {
 });
 
 // ---------------------------------------------------------------------------
-// WebSocket relay
-// ---------------------------------------------------------------------------
-const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_WS_PAYLOAD, clientTracking: false });
-
-function send(ws, payload) {
-  if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(payload));
-}
-
-function broadcast(room, payload) {
-  const data = JSON.stringify(payload);
-  for (const session of room.sessions.values()) {
-    const ws = session.ws;
-    if (ws && ws.readyState === ws.OPEN) ws.send(data);
-  }
-}
-
-function sendModMembers(room) {
-  const members = modMembers(room);
-  for (const session of room.sessions.values()) {
-    if (session.isMod && session.ws) send(session.ws, { type: 'mod-members', members });
-  }
-}
-
-// Presence is versioned and idempotent: every broadcast carries the full
-// member list plus a monotonically increasing version, and clients drop
-// anything older than what they already have (out-of-order delivery over
-// Tor can reorder frames).
-function broadcastPresence(room) {
-  room.presenceVersion += 1;
-  broadcast(room, {
-    type: 'presence',
-    v: room.presenceVersion,
-    n: presenceOf(room),
-    members: publicMembers(room),
-  });
-  sendModMembers(room);
-}
-
-function storeMessage(room, message) {
-  room.messages.push(message);
-  room.lastActivity = message.ts;
-  if (room.messages.length > MAX_MESSAGES_PER_ROOM) {
-    room.messages.splice(0, room.messages.length - MAX_MESSAGES_PER_ROOM);
-  }
-}
-
-function refill(client) {
-  const now = Date.now();
-  const elapsed = (now - client.lastRefill) / 1000;
-  client.tokens = Math.min(RATE_BURST, client.tokens + elapsed * RATE_PER_SEC);
-  client.lastRefill = now;
-  return client.tokens >= 1;
-}
-
-function acceptEnvelope(input) {
-  if (!input || typeof input !== 'object') return null;
-  if (input.k === 'aes-gcm') {
-    const iv = String(input.iv || '');
-    const ct = String(input.ct || '');
-    if (!/^[A-Za-z0-9_-]{16}$/.test(iv)) return null;
-    if (ct.length < 8 || ct.length > MAX_ENVELOPE || !/^[A-Za-z0-9_-]+$/.test(ct)) return null;
-    return { kind: 'enc', iv, ct };
-  }
-  if (typeof input.p === 'string') {
-    const text = sanitizePlain(input.p);
-    if (!text) return null;
-    return { kind: 'plain', text };
-  }
-  return null;
-}
-
-// ---------------------------------------------------------------------------
-// Moderation (server-enforced; every action re-checks the connection's
-// server-side isMod flag — client-supplied role fields are never trusted)
-// ---------------------------------------------------------------------------
-function destroyRoom(room) {
-  rooms.delete(room.slug);
-  for (const session of room.sessions.values()) {
-    if (session.graceTimer) clearTimeout(session.graceTimer);
-    const ws = session.ws;
-    if (!ws) continue;
-    send(ws, { type: 'room-closed' });
-    try {
-      ws.close(1008, 'room closed by moderator');
-    } catch {
-      /* ignore */
-    }
-  }
-  room.sessions.clear();
-  room.handles.clear();
-}
-
-function handleModAuth(conn, token) {
-  const { room, ws, session } = conn;
-  if (session.isMod) {
-    send(ws, { type: 'mod-ok', mod: true, members: modMembers(room) });
-    return;
-  }
-  if (verifyModToken(room, token)) {
-    session.isMod = true;
-    send(ws, { type: 'mod-ok', mod: true, members: modMembers(room) });
-    broadcastPresence(room); // everyone's member list gains the badge
-    return;
-  }
-  conn.modStrikes += 1;
-  send(ws, { type: 'mod-denied' });
-  if (conn.modStrikes >= 30) {
-    try {
-      ws.close(1008, 'moderator auth failed');
-    } catch {
-      /* ignore */
-    }
-  }
-}
-
-function sanitizeNotice(input) {
-  if (typeof input !== 'string') return '';
-  return input.replace(/\u0000/g, '').trim().slice(0, MAX_NOTICE_CHARS);
-}
-
-function resolveTarget(room, payload) {
-  const sid = typeof payload?.sid === 'string' ? payload.sid : '';
-  const handle = typeof payload?.handle === 'string' ? payload.handle : '';
-  let session = sid ? room.sessions.get(sid) : null;
-  if (!session && handle) {
-    for (const candidate of room.sessions.values()) {
-      if (candidate.handle === handle) {
-        session = candidate;
-        break;
-      }
-    }
-  }
-  return {
-    session: session || null,
-    sid: sid || session?.sid || '',
-    handle: handle || session?.handle || '',
-  };
-}
-
-// Immediate removal (kick/ban): no grace period, and the socket's close
-// handler must not start one either (session.ws is cleared first).
-function sessionLeaveNow(room, session) {
-  if (session.graceTimer) clearTimeout(session.graceTimer);
-  session.graceTimer = null;
-  session.ws = null;
-  room.sessions.delete(session.sid);
-  room.handles.delete(session.handle);
-}
-
-function handleModAction(conn, payload) {
-  const { room, ws, session } = conn;
-  if (!session.isMod) {
-    conn.modStrikes += 1;
-    send(ws, { type: 'error', error: 'forbidden' });
-    if (conn.modStrikes >= RATE_STRIKES) {
-      try {
-        ws.close(1008, 'moderator auth required');
-      } catch {
-        /* ignore */
-      }
-    }
-    return;
-  }
-
-  switch (payload.type) {
-    case 'mod-delete': {
-      const id = typeof payload.id === 'string' ? payload.id : '';
-      const index = room.messages.findIndex((m) => m.id === id);
-      if (index < 0) return;
-      const old = room.messages[index];
-      if (old.kind === 'removed') return;
-      // Tombstone: works on ciphertext too (deletion needs no decryption).
-      // Handle/time stay so clients show a "removed by moderator" line.
-      const tombstone = {
-        id: old.id,
-        handle: old.handle,
-        color: old.color,
-        kind: 'removed',
-        ts: old.ts,
-      };
-      room.messages[index] = tombstone;
-      broadcast(room, { type: 'deleted', id: old.id, message: tombstone });
-      return;
-    }
-
-    case 'mod-clear': {
-      room.messages = [];
-      broadcast(room, { type: 'cleared' });
-      return;
-    }
-
-    case 'mod-close': {
-      if (room.kind === 'lobby') {
-        send(ws, { type: 'error', error: 'the lobby cannot be closed' });
-        return;
-      }
-      destroyRoom(room);
-      return;
-    }
-
-    case 'mod-lock': {
-      room.locked = payload.locked === true;
-      broadcast(room, { type: 'locked', locked: room.locked });
-      return;
-    }
-
-    case 'mod-notice': {
-      room.notice = sanitizeNotice(payload.text);
-      broadcast(room, { type: 'notice', notice: room.notice });
-      return;
-    }
-
-    case 'mod-kick':
-    case 'mod-ban':
-    case 'mod-mute':
-    case 'mod-unmute': {
-      const target = resolveTarget(room, payload);
-      if (target.session && target.session === session) {
-        send(ws, { type: 'error', error: 'cannot moderate yourself' });
-        return;
-      }
-
-      const targetWs = target.session?.ws || null;
-      if (payload.type === 'mod-kick') {
-        if (target.session) {
-          if (targetWs) {
-            send(targetWs, { type: 'kicked' });
-            try {
-              targetWs.close(1008, 'kicked by moderator');
-            } catch {
-              /* ignore */
-            }
-          }
-          sessionLeaveNow(room, target.session);
-        } else if (target.handle) {
-          room.kickedHandles.add(target.handle);
-          room.posters.delete(target.handle);
-        }
-      } else if (payload.type === 'mod-ban') {
-        if (target.session) {
-          // Bans are per session id (never IP): this sid may not come back.
-          room.bannedSids.add(target.session.sid);
-          room.bannedHandles.add(target.session.handle);
-          if (targetWs) {
-            send(targetWs, { type: 'banned' });
-            try {
-              targetWs.close(1008, 'banned by moderator');
-            } catch {
-              /* ignore */
-            }
-          }
-          sessionLeaveNow(room, target.session);
-        } else if (target.handle) {
-          room.bannedHandles.add(target.handle);
-          room.posters.delete(target.handle);
-        }
-      } else if (target.session) {
-        target.session.muted = payload.type === 'mod-mute';
-        if (targetWs) send(targetWs, { type: 'muted', muted: target.session.muted });
-      } else if (target.handle) {
-        if (payload.type === 'mod-mute') room.mutedHandles.add(target.handle);
-        else room.mutedHandles.delete(target.handle);
-      }
-      broadcastPresence(room);
-      return;
-    }
-
-    default:
-      return;
-  }
-}
-
-// Lobby nickname changes, validated server-side. Empty nick = random.
-function handleSetNick(conn, nickInput) {
-  const { room, ws, session } = conn;
-  if (room.kind !== 'lobby') {
-    send(ws, { type: 'nick-error', error: 'private rooms assign handles' });
-    return;
-  }
-  const nick = typeof nickInput === 'string' ? nickInput.trim() : '';
-  freshPosters(room);
-
-  let next;
-  if (!nick) {
-    next = lobbyRandomNick(room);
-  } else if (isReservedHandle(nick)) {
-    send(ws, { type: 'nick-error', error: 'reserved' });
-    return;
-  } else if (!NICK_RE.test(nick)) {
-    send(ws, { type: 'nick-error', error: 'invalid' });
-    return;
-  } else {
-    // "Taken" applies only to a DIFFERENT session id (or a no-JS poster).
-    const taken =
-      [...room.sessions.values()].some((s) => s !== session && s.handle === nick) ||
-      room.posters.has(nick);
-    if (taken) {
-      send(ws, { type: 'nick-error', error: 'taken' });
-      return;
-    }
-    next = nick;
-  }
-
-  if (next !== session.handle) {
-    room.handles.delete(session.handle);
-    session.handle = next;
-    room.handles.add(next);
-  }
-  send(ws, { type: 'nick-ok', handle: session.handle, color: session.color });
-  broadcastPresence(room);
-}
-
-function attach(ws, room, presentedSid = '', wantHandle = '', wantColor = NaN) {
-  // Session identity comes from the client (sessionStorage, memory fallback)
-  // and is the ONLY key for nickname ownership, presence, bans and mute.
-  const sid =
-    presentedSid && SID_RE.test(presentedSid)
-      ? presentedSid
-      : randomBytes(12).toString('base64url');
-
-  // A banned session presenting its old session id never gets in.
-  if (room.bannedSids.has(sid)) {
-    send(ws, { type: 'banned' });
-    try {
-      ws.close(1008, 'banned by moderator');
-    } catch {
-      /* ignore */
-    }
-    return;
-  }
-
-  const existing = room.sessions.get(sid);
-  const resumed = Boolean(existing);
-  if (existing && existing.ws && existing.ws !== ws) {
-    // Same session id on a newer socket: the new connection REPLACES the old
-    // one quietly and inherits nickname, color and moderator state. The old
-    // socket is told so its tab can show "opened elsewhere".
-    const old = existing.ws;
-    old.umbraSuperseded = true;
-    existing.ws = null;
-    send(old, { type: 'replaced' });
-    try {
-      old.close(4001, 'opened elsewhere');
-    } catch {
-      /* ignore */
-    }
-  }
-
-  const session = existing || {
-    sid,
-    handle: null,
-    color: null,
-    isMod: false,
-    muted: false,
-    ws: null,
-    lastSeen: Date.now(),
-    graceTimer: null,
-  };
-  if (session.graceTimer) {
-    clearTimeout(session.graceTimer); // resumed within grace: no leave/rejoin
-    session.graceTimer = null;
-  }
-  session.ws = ws;
-  session.lastSeen = Date.now();
-  room.sessions.set(sid, session);
-
-  // Identity selection.
-  // Lobby: the client presents a nickname (?nick=). An existing session for
-  // this sid KEEPS its nickname (reconnects are never told "taken" for their
-  // own name); a new session gets the requested one if valid and free, else a
-  // random one with a nickStatus the client can act on.
-  // Private rooms: keep the session's handle, or honor ?h= for a new one.
-  let nickStatus = null;
-  if (room.kind === 'lobby') {
-    freshPosters(room);
-    if (session.handle) {
-      nickStatus = 'resumed';
-    } else if (wantHandle) {
-      // wantHandle carries ?nick= for lobby connections (see upgrade).
-      if (isReservedHandle(wantHandle)) {
-        nickStatus = 'reserved';
-      } else if (!NICK_RE.test(wantHandle)) {
-        nickStatus = 'invalid';
-      } else if (room.handles.has(wantHandle) || room.posters.has(wantHandle)) {
-        nickStatus = 'taken';
-      } else {
-        nickStatus = 'ok';
-        session.handle = wantHandle;
-      }
-      if (!session.handle) session.handle = lobbyRandomNick(room);
-    } else {
-      nickStatus = 'random';
-      session.handle = lobbyRandomNick(room);
-    }
-    if (session.color == null) {
-      session.color =
-        Number.isInteger(wantColor) && wantColor >= 0 && wantColor < COLORS
-          ? wantColor
-          : randomInt(COLORS);
-    }
-  } else {
-    if (!session.handle) {
-      if (
-        HANDLE_RE.test(wantHandle) &&
-        !isReservedHandle(wantHandle) &&
-        !room.handles.has(wantHandle)
-      ) {
-        session.handle = wantHandle;
-      } else {
-        session.handle = uniqueHandle(room.handles);
-      }
-    }
-    if (session.color == null) {
-      session.color =
-        Number.isInteger(wantColor) && wantColor >= 0 && wantColor < COLORS
-          ? wantColor
-          : randomInt(COLORS);
-    }
-  }
-  room.handles.add(session.handle);
-
-  const conn = {
-    ws,
-    room,
-    session,
-    sid: session.sid,
-    modStrikes: 0,
-    tokens: RATE_BURST,
-    lastRefill: Date.now(),
-    strikes: 0,
-  };
-
-  totalWsConnections += 1;
-
-  send(ws, {
-    type: 'welcome',
-    handle: session.handle,
-    color: session.color,
-    sid,
-    mod: session.isMod === true,
-    resumed,
-    room: room.slug,
-    kind: room.kind,
-    nickStatus,
-    presence: presenceOf(room),
-    presenceVersion: room.presenceVersion,
-    members: publicMembers(room),
-    locked: room.locked === true,
-    notice: room.notice,
-    messages: room.messages.slice(-100),
-  });
-  if (session.muted) send(ws, { type: 'muted', muted: true });
-  // A resumed moderator keeps the toolbar without re-entering the token
-  // (the client re-authenticates anyway on every open).
-  if (session.isMod) send(ws, { type: 'mod-ok', mod: true, members: modMembers(room) });
-  broadcastPresence(room);
-
-  ws.on('pong', () => {
-    ws.umbraMissedPongs = 0;
-  });
-
-  ws.on('message', (data, isBinary) => {
-    if (isBinary) {
-      ws.close(1003, 'text only');
-      return;
-    }
-
-    let payload;
-    try {
-      payload = JSON.parse(data.toString('utf8'));
-    } catch {
-      return;
-    }
-    if (!payload || typeof payload !== 'object') return;
-
-    // App-level keepalive: answered even on an otherwise idle connection so
-    // the client can detect a half-open socket in both directions.
-    if (payload.type === 'keepalive') {
-      send(ws, { type: 'pong' });
-      return;
-    }
-
-    // Control plane first: moderator auth + actions are not billed to the
-    // chat rate-limit bucket (and are re-authorized server-side every time).
-    if (payload.type === 'auth-mod') {
-      handleModAuth(conn, payload.token);
-      return;
-    }
-    if (typeof payload.type === 'string' && payload.type.startsWith('mod-')) {
-      handleModAction(conn, payload);
-      return;
-    }
-    if (payload.type === 'set-nick') {
-      handleSetNick(conn, payload.nick);
-      return;
-    }
-    if (payload.type !== 'send') return;
-
-    if (session.muted) {
-      send(ws, { type: 'error', error: 'muted' });
-      return;
-    }
-    if (room.locked && !session.isMod) {
-      send(ws, { type: 'error', error: 'room locked' });
-      return;
-    }
-
-    // Kind enforcement at the relay: private rooms are ciphertext-only,
-    // the lobby is plaintext-only. Rejected before the rate-limit bucket
-    // so downgrade attempts cost the sender nothing but also gain nothing.
-    const probe = acceptEnvelope(payload.m);
-    if (probe) {
-      if (room.kind === 'lobby' && probe.kind === 'enc') {
-        send(ws, { type: 'error', error: 'lobby is plaintext only' });
-        return;
-      }
-      if (room.kind !== 'lobby' && probe.kind === 'plain') {
-        send(ws, { type: 'error', error: 'encrypted room' });
-        return;
-      }
-    }
-
-    if (!refill(conn)) {
-      conn.strikes += 1;
-      send(ws, { type: 'error', error: 'slow down' });
-      if (conn.strikes >= RATE_STRIKES) ws.close(1008, 'rate limit');
-      return;
-    }
-    conn.tokens -= 1;
-
-    const envelope = acceptEnvelope(payload.m);
-    if (!envelope) {
-      send(ws, { type: 'error', error: 'invalid message' });
-      return;
-    }
-    if (envelope.kind === 'enc' && envelope.ct.length > MAX_ENVELOPE) return;
-
-    const message = {
-      id: randomBytes(8).toString('base64url'),
-      handle: session.handle,
-      color: session.color,
-      ...envelope,
-      // Server-stamped from the verified session state only. Any
-      // client-supplied role/mod fields above are ignored by construction.
-      mod: session.isMod === true,
-      ts: Date.now(),
-    };
-    storeMessage(room, message);
-    broadcast(room, { type: 'message', message });
-  });
-
-  let counted = true;
-  ws.on('close', () => {
-    if (counted) {
-      counted = false;
-      totalWsConnections = Math.max(0, totalWsConnections - 1);
-    }
-    if (ws.umbraSuperseded) return; // identity already moved to a newer socket
-    if (session.ws !== ws) return;  // replaced/kicked/removed elsewhere
-    session.ws = null;
-    session.lastSeen = Date.now();
-    if (room.sessions.get(session.sid) !== session) return;
-
-    // Grace period: the member stays listed as present for GRACE_MS. Only if
-    // they don't resume is a single "left" broadcast made.
-    const timer = setTimeout(() => {
-      session.graceTimer = null;
-      if (session.ws) return;
-      if (room.sessions.get(session.sid) !== session) return;
-      room.sessions.delete(session.sid);
-      room.handles.delete(session.handle);
-      broadcastPresence(room);
-    }, GRACE_MS);
-    timer.unref?.();
-    session.graceTimer = timer;
-
-    // Moderators see the socket drop immediately; the public count does not
-    // flap for a quick resume.
-    sendModMembers(room);
-  });
-
-  ws.on('error', () => {
-    /* never log connection details */
-  });
-}
-
-// Live sockets for a room (sessions in their grace period hold no socket).
-function activeConnections(room) {
-  let n = 0;
-  for (const session of room.sessions.values()) {
-    if (session.ws) n += 1;
-  }
-  return n;
-}
-
-app.server.on('upgrade', (req, socket, head) => {
-  let url;
-  try {
-    url = new URL(req.url, 'http://localhost');
-  } catch {
-    socket.destroy();
-    return;
-  }
-  if (url.pathname !== '/ws') {
-    socket.destroy();
-    return;
-  }
-  if (!originAllowed(req)) {
-    socket.destroy();
-    return;
-  }
-
-  const slug = url.searchParams.get('room') || '';
-  const room = validSlug(slug) ? rooms.get(slug) : null;
-  if (!room) {
-    socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
-    socket.destroy();
-    return;
-  }
-  if (activeConnections(room) >= ROOM_CAP) {
-    socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n');
-    socket.destroy();
-    return;
-  }
-  if (totalWsConnections >= MAX_WS_CONNECTIONS) {
-    socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n');
-    socket.destroy();
-    return;
-  }
-
-  const sid = url.searchParams.get('sid') || '';
-  // Lobby connections present ?nick=; private-room reconnects present the
-  // previously assigned handle as ?h=. attach() interprets per room kind.
-  const wantHandle = url.searchParams.get('nick') || url.searchParams.get('h') || '';
-  const wantColor = Number(url.searchParams.get('c'));
-
-  wss.handleUpgrade(req, socket, head, (ws) => {
-    wss.emit('connection', ws, req, room, sid, wantHandle, wantColor);
-  });
-});
-
-wss.on('connection', (ws, _req, room, sid, wantHandle, wantColor) =>
-  attach(ws, room, sid, wantHandle, wantColor),
-);
-
-// ---------------------------------------------------------------------------
 // Housekeeping
 // ---------------------------------------------------------------------------
 setInterval(() => {
-  const now = Date.now();
-  const cutoff = now - TTL_MS;
-  const idleCutoff = now - ROOM_IDLE_MS;
+  const t = now();
+  const cutoff = t - TTL_MS;
+  const idleCutoff = t - ROOM_IDLE_MS;
   for (const room of rooms.values()) {
     if (room.messages.length && room.messages[0].ts < cutoff) {
       room.messages = room.messages.filter((m) => m.ts >= cutoff);
     }
-    const hadPosters = room.posters.size > 0;
-    freshPosters(room);
-    if (hadPosters) broadcastPresence(room);
-    // Evict rooms with no clients and no activity for ROOM_IDLE_MS (24h by
-    // default). A room people are sitting in is not idle, even if quiet.
-    // The lobby is permanent: its messages expire above, the room never does.
+    // Sessions silent past the gone threshold are removed; banned tokens are
+    // kept in bannedSids regardless.
+    let presenceChanged = false;
+    for (const [sid, session] of room.sessions) {
+      if (presenceState(session.lastSeen, t) === 'gone') {
+        room.sessions.delete(sid);
+        room.handles.delete(session.handle);
+        presenceChanged = true;
+      }
+    }
+    const postersBefore = room.posters.size;
+    presentMembers(room); // prunes gone posters
+    if (room.posters.size !== postersBefore) presenceChanged = true;
+    if (presenceChanged) bumpState(room);
+
+    // Evict rooms with no sessions and no activity for ROOM_IDLE_MS (24h by
+    // default). The lobby is permanent.
     if (room.kind !== 'lobby' && room.sessions.size === 0 && room.lastActivity < idleCutoff) {
       rooms.delete(room.slug);
     }
   }
 }, SWEEP_MS).unref();
-
-// Drop sockets that stop answering pings: ping every PING_MS, terminate after
-// two missed pongs (~2 intervals). A terminated socket goes through the normal
-// close path, so the session keeps its grace period.
-setInterval(() => {
-  for (const room of rooms.values()) {
-    for (const session of room.sessions.values()) {
-      const ws = session.ws;
-      if (!ws) continue;
-      if ((ws.umbraMissedPongs || 0) >= 2) {
-        ws.terminate();
-        continue;
-      }
-      ws.umbraMissedPongs = (ws.umbraMissedPongs || 0) + 1;
-      try {
-        ws.ping();
-      } catch {
-        /* ignore */
-      }
-    }
-  }
-}, PING_MS).unref();
 
 // ---------------------------------------------------------------------------
 // Health server (loopback only; never forwarded by Tor)
@@ -1313,15 +1110,24 @@ function healthPayload() {
     rooms: privateRoomCount(),
     lobby: rooms.has(LOBBY_SLUG),
     messages: [...rooms.values()].reduce((n, r) => n + r.messages.length, 0),
-    connections: totalWsConnections,
-    uptime: Math.floor((Date.now() - startedAt) / 1000),
+    sessions: [...rooms.values()].reduce((n, r) => n + r.sessions.size, 0),
+    waiters: [...rooms.values()].reduce((n, r) => n + r.waiters.size, 0),
+    uptime: Math.floor((now() - startedAt) / 1000),
     onion: Boolean(onion),
   };
 }
 
 const healthServer = createServer((req, res) => {
-  const pathOnly = (req.url || '').split('?')[0];
-  if ((req.method !== 'GET' && req.method !== 'HEAD') || pathOnly !== '/health') {
+  const url = new URL(req.url || '/', 'http://localhost');
+  if (TEST_CLOCK && req.method === 'POST' && url.pathname === '/clock') {
+    // Test-only fake clock: advance the server's notion of time.
+    const advance = Number(url.searchParams.get('advance') || 0);
+    if (Number.isFinite(advance)) clockOffset += advance;
+    res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+    res.end(JSON.stringify({ ok: true, offset: clockOffset }));
+    return;
+  }
+  if ((req.method !== 'GET' && req.method !== 'HEAD') || url.pathname !== '/health') {
     res.writeHead(404, { 'content-type': 'application/json', 'cache-control': 'no-store' });
     res.end(JSON.stringify({ ok: false }));
     return;
@@ -1341,7 +1147,7 @@ try {
     healthServer.listen(HEALTH_PORT, HEALTH_HOST, resolve);
   });
   console.log(`[umbra] health listening on ${HEALTH_HOST}:${HEALTH_PORT} (loopback only, not forwarded by tor)`);
-} catch (err) {
+} catch {
   console.error('[umbra] failed to start');
   process.exit(1);
 }
@@ -1349,7 +1155,6 @@ try {
 for (const signal of ['SIGINT', 'SIGTERM']) {
   process.on(signal, async () => {
     clearInterval(onionTimer);
-    wss.close();
     healthServer.close();
     await app.close().catch(() => {});
     process.exit(0);

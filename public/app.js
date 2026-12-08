@@ -368,11 +368,14 @@
     messages: [],
     seen: new Set(),
     missingKey: false,
-    ws: null,
     retry: 0,
     closed: false,
-    historyLoaded: false,
-    connectTimer: 0,
+    // long-poll cursor: last message id rendered, last state version seen
+    cursor: 0,
+    version: -1,
+    cleared: 0,
+    pollAbort: null,
+    pollTimer: 0,
     // moderation (all server-verified; defaults are the unprivileged state)
     modToken: null,
     isMod: false,
@@ -381,13 +384,10 @@
     muted: false,
     members: [],
     modMembers: [],
-    // reload persistence (sessionStorage mirror of the fragment secrets)
+    // tab persistence (sessionStorage mirror of the fragment secrets)
     roomKey: null,
     savedColor: null,
     nickPending: false,
-    presenceVersion: -1,
-    replaced: false,
-    lastHeard: 0,
   };
 
   let renderChain = Promise.resolve();
@@ -417,7 +417,7 @@
     plainPill.hidden = encrypted;
   }
 
-  // --- moderation helpers ---------------------------------------------------
+  // --- persistence (tab-scoped) ---------------------------------------------
   function modTokenFromHash() {
     const match = /[#&]mod=([A-Za-z0-9_-]+)/.exec(location.hash);
     return match ? match[1] : null;
@@ -428,11 +428,6 @@
     if (field && state.modToken) field.value = state.modToken;
   }
 
-  // Reload persistence, tab-scoped only (sessionStorage): the moderator
-  // token, room key, assigned handle/color and session id survive reloads
-  // and reconnects in this tab, but are gone when the tab closes. They are
-  // never sent anywhere except: the mod token in the WS auth message, and
-  // handle/color/sid as WS query params (no secrets in any URL).
   function loadStoredSession() {
     if (!sessionStore) return null;
     try {
@@ -463,6 +458,7 @@
     }
   }
 
+  // --- room flags -----------------------------------------------------------
   function setNotice(text) {
     if (!noticeEl) return;
     noticeEl.textContent = text || '';
@@ -503,6 +499,7 @@
     if (sendBtn) sendBtn.disabled = disabled;
   }
 
+  // --- moderator badge / UI ---------------------------------------------------
   function createModBadge() {
     const badge = document.createElement('span');
     badge.className = 'badge-mod';
@@ -571,13 +568,7 @@
     if (nickGate) nickGate.hidden = true;
   }
 
-  function sendSetNick(nick) {
-    if (!sendOnSocket({ type: 'set-nick', nick })) {
-      toast('reconnecting \u2014 nickname not saved yet');
-    }
-  }
-
-  // --- crypto --------------------------------------------------------------
+  // --- crypto (only needed by private rooms) ---------------------------------
   function keyFromHash() {
     const match = /[#&](?:k|key)=([A-Za-z0-9_-]+)/.exec(location.hash);
     return match ? match[1] : null;
@@ -715,6 +706,31 @@
     inner.append(article);
   }
 
+  // A moderator removed a message we already had: swap it for a tombstone
+  // in place (textContent only).
+  function markRemoved(id) {
+    const index = state.messages.findIndex((m) => m && m.id === id);
+    if (index >= 0) {
+      state.messages[index] = {
+        id,
+        kind: 'removed',
+        handle: state.messages[index].handle,
+        color: state.messages[index].color,
+        ts: state.messages[index].ts,
+      };
+    }
+    const article = inner ? inner.querySelector(`.msg[data-id="${CSS.escape(String(id))}"]`) : null;
+    if (!article) return;
+    article.classList.add('is-removed');
+    article.querySelector('.msg-delete')?.remove();
+    const old = article.querySelector('.msg-text');
+    const removed = document.createElement('p');
+    removed.className = 'msg-text removed-text';
+    removed.textContent = 'message removed by moderator';
+    if (old) old.replaceWith(removed);
+    else article.querySelector('.msg-main')?.append(removed);
+  }
+
   function renderHistory(list) {
     renderChain = renderChain
       .then(async () => {
@@ -727,7 +743,6 @@
           state.seen.add(message.id);
           await appendMessage(message);
         }
-        state.historyLoaded = true;
         scrollToBottom();
       })
       .catch(() => {});
@@ -735,7 +750,7 @@
   }
 
   function queueAppend(message) {
-    if (!message || !message.id || state.seen.has(message.id)) return;
+    if (!message || message.id == null || state.seen.has(message.id)) return;
     state.seen.add(message.id);
     state.messages.push(message);
     updateEncryptionMarker();
@@ -788,7 +803,7 @@
 
     for (const member of state.members) {
       const chip = document.createElement('span');
-      chip.className = member.mod ? 'member-chip is-mod' : 'member-chip';
+      chip.className = `${member.mod ? 'member-chip is-mod' : 'member-chip'}${member.state === 'idle' ? ' is-idle' : ''}`;
 
       const dot = document.createElement('span');
       dot.className = `avatar dot-${Number(member.color) || 0}`;
@@ -860,7 +875,6 @@
         state.modToken = pastedMod[1];
         fillModField();
         saveStoredSession();
-        if (wsOpen()) sendOnSocket({ type: 'auth-mod', token: state.modToken });
       }
       const match = /[#&](?:k|key)=([A-Za-z0-9_-]+)/.exec(secret);
       if (match) secret = match[1];
@@ -911,338 +925,194 @@
     });
   }
 
-  // --- websocket -----------------------------------------------------------
-  function wsOpen() {
-    try {
-      return !!state.ws && state.ws.readyState === WebSocket.OPEN;
-    } catch {
-      return false;
-    }
+  // --- HTTP transport: long-polling, no WebSocket ---------------------------
+  function pollUrl() {
+    const parts = [`since=${encodeURIComponent(String(state.cursor))}`, `v=${encodeURIComponent(String(state.version))}`];
+    if (state.sid) parts.push(`sid=${encodeURIComponent(state.sid)}`);
+    if (state.handle) parts.push(`${isLobby ? 'nick' : 'h'}=${encodeURIComponent(state.handle)}`);
+    if (Number.isInteger(state.savedColor)) parts.push(`c=${state.savedColor}`);
+    return `/r/${slug}/poll?${parts.join('&')}`;
   }
 
-  function sendOnSocket(payload) {
-    if (!wsOpen()) return false;
-    try {
-      state.ws.send(JSON.stringify(payload));
-      return true;
-    } catch {
-      return false;
-    }
+  function schedulePoll(delayMs) {
+    clearTimeout(state.pollTimer);
+    state.pollTimer = setTimeout(pollOnce, delayMs);
   }
 
-  function connect() {
+  async function pollOnce() {
     if (state.closed) return;
-    clearTimeout(state.connectTimer);
-    setConn('', 'connecting');
-
-    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    // Reconnecting with our server-issued session id keeps bans enforceable
-    // (a banned sid is turned away) without ever involving an IP address.
-    const sidQs = state.sid ? `&sid=${encodeURIComponent(state.sid)}` : '';
-    // Presenting our assigned handle keeps the same identity across
-    // reloads/reconnects; the server honors it only if still free.
-    // Neither param carries a secret — the mod token travels only in the
-    // WS auth message body. In the lobby we present our stored nickname
-    // the same way (?nick=) and the server reports nickStatus back.
-    const handleQs = isLobby
-      ? state.handle
-        ? `&nick=${encodeURIComponent(state.handle)}&c=${Number(state.savedColor) || 0}`
-        : ''
-      : state.handle
-        ? `&h=${encodeURIComponent(state.handle)}&c=${Number(state.savedColor) || 0}`
-        : '';
-    if (typeof WebSocket === 'undefined') {
-      // No WebSocket at all: the server-rendered form still works (lobby /
-      // no-JS), so say what's happening instead of failing silently.
-      setConn('down', 'no websocket \u2014 using form fallback');
-      return;
-    }
-
-    let socket;
-    try {
-      socket = new WebSocket(
-        `${proto}//${location.host}/ws?room=${encodeURIComponent(slug)}${sidQs}${handleQs}`,
-      );
-    } catch {
-      // Constructor can throw (e.g. CSP blocking the connection). Show it
-      // and retry with backoff rather than blanking.
-      setConn('down', 'reconnecting');
-      state.retry = Math.min(state.retry + 1, 6);
-      state.connectTimer = setTimeout(connect, Math.min(1000 * 2 ** (state.retry - 1), 15000));
-      return;
-    }
-    state.ws = socket;
-
-    // A handshake that hangs (slow Tor circuit, dropped connection) must
-    // not sit silent on "connecting": surface it and retry via close.
-    const openTimer = setTimeout(() => {
-      if (state.ws === socket && socket.readyState === WebSocket.CONNECTING) {
-        setConn('down', 'reconnecting');
-        try {
-          socket.close();
-        } catch {
-          /* ignore */
-        }
-      }
-    }, 20_000);
-
-    socket.addEventListener('open', () => {
-      clearTimeout(openTimer);
-      state.retry = 0;
-      state.lastHeard = Date.now();
-      setConn('live', 'connected');
-      // Verify moderator rights server-side; the token goes nowhere else.
-      if (state.modToken) {
-        sendOnSocket({ type: 'auth-mod', token: state.modToken });
-      }
-    });
-
-    socket.addEventListener('message', (event) => {
-      state.lastHeard = Date.now();
-      let payload;
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    state.pollAbort = controller;
+    // Longer than the server's 25s hold: catches a hung request.
+    const watchdog = setTimeout(() => {
       try {
-        payload = JSON.parse(event.data);
-      } catch {
-        return;
-      }
-      if (!payload || typeof payload !== 'object') return;
-
-      if (payload.type === 'replaced') {
-        // Another tab took over this session id.
-        state.replaced = true;
-        setConn('down', 'opened elsewhere');
-        setBanner('this room is now open in another tab \u2014 this tab is disconnected');
-        return;
-      }
-
-      if (payload.type === 'welcome') {
-        if (payload.handle) setHandle(payload.handle, payload.color);
-        if (isLobby && payload.nickStatus) {
-          if (
-            payload.nickStatus === 'ok' ||
-            payload.nickStatus === 'random' ||
-            payload.nickStatus === 'resumed'
-          ) {
-            // 'random' = server assigned us a nickname on first join,
-            // 'resumed' = a reconnect kept our own nickname. Both are our
-            // joined identity (already in everyone's presence list, stored
-            // by setHandle) — auto-confirm them; the gate is only for
-            // rejected nicknames.
-            state.nickPending = false;
-            hideNickGate();
-          } else {
-            state.nickPending = true;
-            showNickGate(payload.nickStatus);
-            updateComposerState();
-          }
-        }
-        if (Number.isFinite(Number(payload.presenceVersion))) {
-          state.presenceVersion = Number(payload.presenceVersion);
-        }
-        if (payload.sid) {
-          state.sid = payload.sid;
-          saveStoredSession();
-        }
-        state.locked = payload.locked === true;
-        setLockedPill(state.locked);
-        setNotice(typeof payload.notice === 'string' ? payload.notice : '');
-        if (Array.isArray(payload.members)) {
-          state.members = payload.members;
-          renderMembers();
-        }
-        setPresence(payload.presence);
-        if (Array.isArray(payload.messages)) {
-          if (!state.historyLoaded) {
-            const encrypted = payload.messages.some((m) => m.kind === 'enc');
-            if (encrypted && !state.key) {
-              state.missingKey = true;
-              renderHistory(payload.messages).then(() => {
-                updateEncryptionMarker();
-                lockRoom('this room is encrypted \u2014 paste the key from the invite link to read and write');
-              });
-            } else {
-              renderHistory(payload.messages).then(updateEncryptionMarker);
-            }
-          } else {
-            for (const message of payload.messages) queueAppend(message);
-          }
-        }
-        state.retry = 0;
-        setConn('live', 'connected');
-        return;
-      }
-
-      if (payload.type === 'presence') {
-        // Idempotent presence: drop out-of-order/older versions.
-        const version = Number(payload.v);
-        if (Number.isFinite(version)) {
-          if (version <= state.presenceVersion) return;
-          state.presenceVersion = version;
-        }
-        setPresence(payload.n);
-        if (Array.isArray(payload.members)) {
-          state.members = payload.members;
-          renderMembers();
-        }
-        return;
-      }
-
-      if (payload.type === 'nick-ok') {
-        state.nickPending = false;
-        hideNickGate();
-        setHandle(payload.handle, payload.color);
-        updateComposerState();
-        return;
-      }
-
-      if (payload.type === 'nick-error') {
-        const error = payload.error || 'invalid';
-        if (isLobby) {
-          state.nickPending = true;
-          showNickGate(error);
-          updateComposerState();
-        } else toast(nickErrorText(error));
-        if (nickInput) nickInput.value = state.handle;
-        return;
-      }
-
-      if (payload.type === 'mod-ok') {
-        state.isMod = true;
-        if (Array.isArray(payload.members)) state.modMembers = payload.members;
-        refreshModUi();
-        renderMembers();
-        updateComposerState();
-        setBanner(
-          'moderator \u2014 bookmark this page: the #mod= link in your address bar is your only moderator key',
-        );
-        return;
-      }
-
-      if (payload.type === 'mod-denied') {
-        state.isMod = false;
-        refreshModUi();
-        setBanner('moderator token was not accepted for this room');
-        return;
-      }
-
-      if (payload.type === 'mod-members') {
-        if (Array.isArray(payload.members)) state.modMembers = payload.members;
-        renderMembers();
-        return;
-      }
-
-      if (payload.type === 'deleted' && payload.message) {
-        const index = state.messages.findIndex((m) => m.id === payload.message.id);
-        if (index >= 0) state.messages[index] = payload.message;
-        renderHistory(state.messages.slice());
-        return;
-      }
-
-      if (payload.type === 'cleared') {
-        state.messages = [];
-        renderHistory([]);
-        return;
-      }
-
-      if (payload.type === 'locked') {
-        state.locked = payload.locked === true;
-        setLockedPill(state.locked);
-        refreshModUi();
-        updateComposerState();
-        if (state.locked && !state.isMod) {
-          setBanner('room locked by moderator \u2014 only the moderator can post');
-        } else if (!state.locked && banner && banner.textContent.startsWith('room locked')) {
-          setBanner('');
-        }
-        return;
-      }
-
-      if (payload.type === 'notice') {
-        setNotice(typeof payload.notice === 'string' ? payload.notice : '');
-        return;
-      }
-
-      if (payload.type === 'muted') {
-        state.muted = payload.muted === true;
-        updateComposerState();
-        setBanner(state.muted ? 'you are muted by the moderator' : '');
-        return;
-      }
-
-      if (payload.type === 'kicked') {
-        state.closed = true;
-        setBanner('you were removed by the moderator');
-        return;
-      }
-
-      if (payload.type === 'banned') {
-        state.closed = true;
-        setBanner('you are banned from this room');
-        return;
-      }
-
-      if (payload.type === 'room-closed') {
-        state.closed = true;
-        setBanner('room closed by moderator');
-        return;
-      }
-
-      if (payload.type === 'message' && payload.message) {
-        queueAppend(payload.message);
-        return;
-      }
-
-      if (payload.type === 'error') {
-        const messages = {
-          'slow down': 'slow down \u2014 one message at a time',
-          muted: 'you are muted by the moderator',
-          'room locked': 'room locked \u2014 only the moderator can post',
-          forbidden: 'moderator action rejected',
-        };
-        toast(messages[payload.error] || 'message rejected');
-      }
-    });
-
-    socket.addEventListener('close', (event) => {
-      // Stale socket (already replaced by a newer connection): ignore.
-      if (state.ws !== socket) return;
-      state.ws = null;
-
-      // Same session id opened in another tab: that tab took over, this one
-      // stops (no reconnect loop).
-      if (state.replaced || (event && event.code === 4001)) {
-        state.closed = true;
-        setConn('down', 'opened elsewhere');
-        setBanner('this room is now open in another tab \u2014 this tab is disconnected');
-        return;
-      }
-      // Moderator removals are final for this tab: no auto-reconnect loop.
-      if (event && event.code === 1008) {
-        state.closed = true;
-        setConn('down', 'removed');
-        if (banner && banner.hidden) {
-          setBanner(event.reason || 'removed by moderator');
-        }
-        return;
-      }
-      setConn('down', 'reconnecting');
-      if (state.closed) return;
-      state.retry = Math.min(state.retry + 1, 6);
-      // Exponential backoff with jitter (50–100%) so a Tor outage doesn't
-      // make every client reconnect in lockstep.
-      const base = Math.min(1000 * 2 ** (state.retry - 1), 15000);
-      const delay = Math.round(base * (0.5 + Math.random() * 0.5));
-      state.connectTimer = setTimeout(connect, delay);
-    });
-
-    socket.addEventListener('error', () => {
-      setConn('down', 'reconnecting');
-      try {
-        socket.close();
+        controller?.abort();
       } catch {
         /* ignore */
       }
+    }, 35_000);
+
+    try {
+      const res = await fetch(pollUrl(), {
+        cache: 'no-store',
+        credentials: 'same-origin',
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+      if (res.status === 403) {
+        state.closed = true;
+        setConn('down', 'removed');
+        setBanner('you are banned from this room');
+        return;
+      }
+      if (!res.ok) throw new Error(`poll ${res.status}`);
+      const data = await res.json();
+      applyPoll(data);
+      state.retry = 0;
+      setConn('live', 'connected');
+      schedulePoll(0); // long-poll returned: go again immediately
+    } catch {
+      // A failed request changes nothing: identity and presence live on the
+      // server, keyed by the session token.
+      setConn('down', 'retrying');
+      state.retry = Math.min(state.retry + 1, 6);
+      const base = Math.min(1000 * 2 ** (state.retry - 1), 15000);
+      schedulePoll(Math.round(base * (0.5 + Math.random() * 0.5)));
+    } finally {
+      clearTimeout(watchdog);
+      state.pollAbort = null;
+    }
+  }
+
+  function applyPoll(data) {
+    if (!data || typeof data !== 'object') return;
+    if (typeof data.sid === 'string') {
+      state.sid = data.sid;
+      saveStoredSession();
+    }
+
+    if (Number.isFinite(Number(data.v))) state.version = Number(data.v);
+
+    if (Number.isFinite(Number(data.cleared)) && Number(data.cleared) > state.cleared) {
+      state.cleared = Number(data.cleared);
+      state.messages = [];
+      state.seen.clear();
+      state.cursor = 0;
+      if (inner) inner.replaceChildren();
+    }
+
+    for (const id of data.removed || []) markRemoved(id);
+
+    if (Array.isArray(data.messages)) {
+      for (const message of data.messages) {
+        if (!message || message.id == null) continue;
+        if (Number(message.id) > state.cursor) state.cursor = Number(message.id);
+        if (message.kind === 'removed') markRemoved(message.id);
+        else queueAppend(message);
+      }
+    }
+
+    if (data.you && typeof data.you === 'object') {
+      if (data.you.handle) setHandle(data.you.handle, data.you.color);
+      state.isMod = data.you.mod === true;
+      state.muted = data.you.muted === true;
+      if (state.isMod && !state.nickPending) hideNickGate();
+      refreshModUi();
+    }
+
+    if (data.presence && typeof data.presence === 'object') {
+      setPresence(data.presence.n);
+      if (Array.isArray(data.presence.members)) {
+        state.members = data.presence.members;
+        renderMembers();
+      }
+    }
+    if (Array.isArray(data.modMembers)) state.modMembers = data.modMembers;
+
+    state.locked = data.locked === true;
+    setLockedPill(state.locked);
+    setNotice(typeof data.notice === 'string' ? data.notice : '');
+    updateComposerState();
+  }
+
+  // POST helper shared by send / nick / moderator actions.
+  async function postJson(path, payload) {
+    const res = await fetch(path, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      credentials: 'same-origin',
+      body: JSON.stringify(payload),
     });
+    let data = {};
+    try {
+      data = await res.json();
+    } catch {
+      /* empty body */
+    }
+    return { status: res.status, data };
+  }
+
+  function newCid() {
+    return b64u(randomBytes(12));
+  }
+
+  async function sendEncrypted(text) {
+    if (!state.key) {
+      lockRoom('this room is encrypted \u2014 paste the key from the invite link to write');
+      return;
+    }
+    let envelope;
+    try {
+      envelope = await encryptMessage(state.key, text);
+    } catch {
+      toast(hasWebCrypto() ? 'encryption failed' : 'encryption unavailable \u2014 this browser blocks WebCrypto');
+      return;
+    }
+    const { status, data } = await postJson(`/r/${slug}/send`, { cid: newCid(), m: envelope });
+    if (status !== 200) {
+      toast(data.error || 'message not sent');
+      return;
+    }
+    input.value = '';
+    resizeInput();
+    updateCount();
+    schedulePoll(0);
+  }
+
+  async function sendPlain(text) {
+    const { status, data } = await postJson(`/r/${slug}/send`, { cid: newCid(), m: { p: text } });
+    if (status !== 200) {
+      toast(data.error || 'message not sent');
+      return false;
+    }
+    input.value = '';
+    resizeInput();
+    updateCount();
+    schedulePoll(0);
+    return true;
+  }
+
+  async function postNick(nick) {
+    const { data } = await postJson(`/r/${slug}/nick`, { nick });
+    if (data && data.ok) {
+      state.nickPending = false;
+      hideNickGate();
+      setHandle(data.handle, data.color);
+      updateComposerState();
+    } else {
+      state.nickPending = true;
+      showNickGate(data && data.error);
+      updateComposerState();
+    }
+    schedulePoll(0);
+  }
+
+  function sendMod(payload) {
+    postJson(`/r/${slug}/mod`, { ...payload, token: state.modToken || '' })
+      .then(({ data }) => {
+        if (!data || !data.ok) toast(data?.error || 'moderator action failed');
+        schedulePoll(0);
+      })
+      .catch(() => toast('moderator action failed'));
   }
 
   // --- composer ------------------------------------------------------------
@@ -1259,35 +1129,6 @@
     charcount.classList.toggle('is-near', n > 1800);
   }
 
-  async function sendEncrypted(text) {
-    if (!state.key) {
-      lockRoom('this room is encrypted \u2014 paste the key from the invite link to write');
-      return;
-    }
-    let envelope;
-    try {
-      envelope = await encryptMessage(state.key, text);
-    } catch {
-      toast(hasWebCrypto() ? 'encryption failed' : 'encryption unavailable \u2014 this browser blocks WebCrypto');
-      return;
-    }
-    if (!sendOnSocket({ type: 'send', m: envelope })) {
-      toast('reconnecting \u2014 your message was not sent');
-      return;
-    }
-    input.value = '';
-    resizeInput();
-    updateCount();
-  }
-
-  function sendPlain(text) {
-    if (!sendOnSocket({ type: 'send', m: { p: text } })) return false;
-    input.value = '';
-    resizeInput();
-    updateCount();
-    return true;
-  }
-
   if (form && input) {
     input.addEventListener('input', () => {
       updateCount();
@@ -1301,39 +1142,20 @@
     });
 
     form.addEventListener('submit', (event) => {
+      event.preventDefault();
       if (state.mode === 'locked') {
-        event.preventDefault();
         if (unlockBox) unlockBox.hidden = false;
-        return;
-      }
-      if (state.muted) {
-        event.preventDefault();
-        toast('you are muted by the moderator');
-        return;
-      }
-      if (state.locked && !state.isMod) {
-        event.preventDefault();
-        toast('room locked \u2014 only the moderator can post');
         return;
       }
 
       const text = input.value.trim();
-      if (!text) {
-        event.preventDefault();
-        return;
-      }
+      if (!text) return;
 
       if (state.mode === 'enc') {
-        event.preventDefault();
         sendEncrypted(text);
         return;
       }
-
-      // plaintext: use the socket when we can, otherwise let the form POST work
-      if (wsOpen()) {
-        event.preventDefault();
-        sendPlain(text);
-      }
+      sendPlain(text);
     });
 
     updateCount();
@@ -1342,69 +1164,59 @@
   }
 
   // --- moderator toolbar + inline actions -----------------------------------
-  function sendMod(payload) {
-    if (!sendOnSocket(payload)) toast('reconnecting \u2014 moderator action not sent');
-  }
-
-  // Lobby nickname gate + composer nickname controls.
-  $('nick-gate-join')?.addEventListener('click', () => {
-    sendSetNick(nickGateInput ? nickGateInput.value.trim() : '');
-  });
-  $('nick-gate-random')?.addEventListener('click', () => sendSetNick(''));
-  nickGateInput?.addEventListener('keydown', (event) => {
-    if (event.key === 'Enter') {
-      event.preventDefault();
-      sendSetNick(nickGateInput.value.trim());
-    }
-  });
-  $('nick-random')?.addEventListener('click', () => sendSetNick(''));
-  nickInput?.addEventListener('change', () => {
-    const value = nickInput.value.trim();
-    if (value && value !== state.handle) sendSetNick(value);
-  });
-
   modLockBtn?.addEventListener('click', () => {
-    sendMod({ type: 'mod-lock', locked: !state.locked });
+    sendMod({ action: 'lock', locked: !state.locked });
   });
 
   $('mod-clear')?.addEventListener('click', () => {
-    if (window.confirm('Delete all messages in this room?')) {
-      sendMod({ type: 'mod-clear' });
-    }
+    if (window.confirm('Delete all messages in this room?')) sendMod({ action: 'clear' });
   });
 
   $('mod-close')?.addEventListener('click', () => {
     if (window.confirm('Close this room for everyone? This cannot be undone.')) {
-      sendMod({ type: 'mod-close' });
+      sendMod({ action: 'close' });
     }
   });
 
   $('mod-notice-form')?.addEventListener('submit', (event) => {
     event.preventDefault();
     const noticeInput = $('mod-notice-input');
-    sendMod({ type: 'mod-notice', text: noticeInput ? noticeInput.value : '' });
+    sendMod({ action: 'notice', text: noticeInput ? noticeInput.value : '' });
   });
 
   inner?.addEventListener('click', (event) => {
     const button = event.target.closest ? event.target.closest('.msg-delete') : null;
     if (!button) return;
-    sendMod({ type: 'mod-delete', id: button.dataset.id || '' });
+    sendMod({ action: 'delete', id: button.dataset.id || '' });
   });
 
   membersEl?.addEventListener('click', (event) => {
     const button = event.target.closest ? event.target.closest('button[data-action]') : null;
     if (!button) return;
-    const typeByAction = {
-      kick: 'mod-kick',
-      ban: 'mod-ban',
-      mute: 'mod-mute',
-    };
-    const type = typeByAction[button.dataset.action];
-    if (!type) return;
-    const payload = { type };
+    const typeByAction = { kick: 'kick', ban: 'ban', mute: 'mute' };
+    const action = typeByAction[button.dataset.action];
+    if (!action) return;
+    const payload = { action };
     if (button.dataset.sid) payload.sid = button.dataset.sid;
     if (button.dataset.handle) payload.handle = button.dataset.handle;
     sendMod(payload);
+  });
+
+  // --- lobby nickname gate controls -----------------------------------------
+  $('nick-gate-join')?.addEventListener('click', () => {
+    postNick(nickGateInput ? nickGateInput.value.trim() : '');
+  });
+  $('nick-gate-random')?.addEventListener('click', () => postNick(''));
+  nickGateInput?.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      postNick(nickGateInput.value.trim());
+    }
+  });
+  $('nick-random')?.addEventListener('click', () => postNick(''));
+  nickInput?.addEventListener('change', () => {
+    const value = nickInput.value.trim();
+    if (value && value !== state.handle) postNick(value);
   });
 
   // --- invite links --------------------------------------------------------
@@ -1427,39 +1239,10 @@
     });
   }
 
-  // --- app-level keepalive + silence watchdog --------------------------------
-  // Tor can half-open a socket: TCP stays "open" but nothing arrives again.
-  // We ping the app every 20s and, if nothing at all is heard for 45s, drop
-  // the socket and reconnect instead of sitting silently dead.
-  setInterval(() => {
-    if (!wsOpen()) {
-      state.lastHeard = Date.now();
-      return;
-    }
-    if (Date.now() - state.lastHeard > 45_000) {
-      const socket = state.ws;
-      try {
-        socket.close();
-      } catch {
-        /* ignore */
-      }
-      // If even the close event is swallowed, force a fresh connection.
-      setTimeout(() => {
-        if (state.ws === socket) {
-          state.ws = null;
-          state.retry = 0;
-          connect();
-        }
-      }, 2000);
-      return;
-    }
-    sendOnSocket({ type: 'keepalive' });
-  }, 20_000);
-
   // --- boot ----------------------------------------------------------------
   (async () => {
     // Fragment wins; otherwise restore this tab's earlier session (survives
-    // reloads and sidebar navigation back to this room, dies with the tab).
+    // reloads, dies with the tab).
     const stored = loadStoredSession();
     state.modToken = modTokenFromHash() || (stored && stored.mod) || null;
     state.roomKey = keyFromHash() || (stored && stored.key) || null;
@@ -1467,23 +1250,18 @@
       state.handle = stored.handle;
       state.savedColor = Number.isInteger(stored.color) ? stored.color : null;
     }
-    if (stored && typeof stored.sid === 'string') {
-      state.sid = stored.sid;
-    }
+    if (stored && typeof stored.sid === 'string') state.sid = stored.sid;
     // Session id belongs to the CLIENT: generated once per tab and kept in
-    // sessionStorage (memory fallback if storage is blocked). It is the key
-    // for presence, nickname ownership and reconnect-replaces-old-socket.
-    if (!state.sid) {
-      state.sid = b64u(randomBytes(18));
-    }
+    // sessionStorage (memory fallback if storage is blocked). The server
+    // issues its own HttpOnly cookie; this is only the fallback.
+    if (!state.sid) state.sid = b64u(randomBytes(18));
     fillModField();
     saveStoredSession();
+
     // The lobby is plaintext-only: never derive/send ciphertext there.
     const secret = isLobby ? null : state.roomKey;
     if (secret) {
       if (!hasWebCrypto()) {
-        // Private rooms need WebCrypto; say so clearly instead of failing
-        // silently. (The lobby never needs it.)
         state.key = null;
         state.mode = 'plain';
         lockRoom(
@@ -1503,18 +1281,19 @@
 
     scrollToBottom();
     updateEncryptionMarker();
-    connect();
+    setConn('', 'connecting');
+    pollOnce();
   })();
 
   window.addEventListener('online', () => {
     state.retry = 0;
-    if (!wsOpen()) connect();
+    schedulePoll(0);
   });
 
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible' && !wsOpen()) {
+    if (document.visibilityState === 'visible') {
       state.retry = 0;
-      connect();
+      schedulePoll(0);
     }
   });
   } catch (err) {

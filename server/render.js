@@ -31,7 +31,8 @@ export function modBadgeHtml() {
 
 function memberChipHtml(member) {
   const badge = member.mod ? ` ${modBadgeHtml()}` : '';
-  return `<span class="member-chip${member.mod ? ' is-mod' : ''}"><span class="avatar dot-${Number(member.color) || 0}" aria-hidden="true"></span><span class="member-handle">${esc(member.handle)}</span>${badge}</span>`;
+  const idle = member.state === 'idle' ? ' is-idle' : '';
+  return `<span class="member-chip${member.mod ? ' is-mod' : ''}${idle}"><span class="avatar dot-${Number(member.color) || 0}" aria-hidden="true"></span><span class="member-handle">${esc(member.handle)}</span>${badge}</span>`;
 }
 
 export function markSvg() {
@@ -215,7 +216,7 @@ function messageHtml(m, isLobby = false) {
 </article>`;
 }
 
-export function roomPage({ onion, rooms, room, handle, color, present, members = [], notice = '', locked = false, kind = 'private' }) {
+export function roomPage({ onion, rooms, room, handle, color, present, members = [], notice = '', locked = false, kind = 'private', refreshSeconds = 20 }) {
   const isLobby = kind === 'lobby';
   const recent = room.messages.slice(-80);
   // Persistent UNENCRYPTED marker in the header.
@@ -317,7 +318,7 @@ export function roomPage({ onion, rooms, room, handle, color, present, members =
       </div>
     </div>`}
 
-    <form class="composer" id="composer" method="post" action="/r/${esc(room.slug)}/post">
+    <form class="composer" id="composer" method="post" action="/r/${esc(room.slug)}/send">
       ${isLobby
         ? `<input class="nick-input mono" id="nick-input" name="handle" value="${esc(handle)}" maxlength="20" autocomplete="off" spellcheck="false" aria-label="Nickname">`
         : `<input type="hidden" name="handle" value="${esc(handle)}">`}
@@ -355,7 +356,7 @@ export function roomPage({ onion, rooms, room, handle, color, present, members =
     // reliably cancel it in Firefox/Tor Browser), so JS mode is pure
     // WebSocket with no page reloads. With JS off it reloads this same
     // room, carrying the handle along (?h=&c=) — never creating a room.
-    head: `<noscript><meta http-equiv="refresh" content="15;url=/r/${esc(room.slug)}?h=${encodeURIComponent(handle)}&amp;c=${Number(color) || 0}" id="nojs-refresh"></noscript>`,
+    head: `<noscript><meta http-equiv="refresh" content="${Number(refreshSeconds) || 20};url=/r/${esc(room.slug)}?h=${encodeURIComponent(handle)}&amp;c=${Number(color) || 0}" id="nojs-refresh"></noscript>`,
   });
 }
 

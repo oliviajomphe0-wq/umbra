@@ -182,8 +182,22 @@ for (const engineName of ['firefox', 'chromium']) {
       assert.equal(self.gateHidden, true, 'assigned nickname is auto-confirmed (no gate)');
       assert.deepEqual(errors, [], 'no uncaught page errors');
 
-      // A second user joins: the first page's presence updates to 2.
-      const page2 = await context.newPage();
+      // A second user joins: same browser but a separate context (separate
+      // cookie jar = separate session). Two tabs in one context would share
+      // a session, and presence must stay 1 in that case.
+      const sameSessionTab = await context.newPage();
+      await sameSessionTab.goto(`${srv.base}/r/lobby`, { waitUntil: 'domcontentloaded' });
+      await page.waitForTimeout(500);
+      assert.equal(
+        Number(await page.textContent('#presence')),
+        1,
+        'two tabs sharing one session count once',
+      );
+      await sameSessionTab.close();
+
+      const context2 = await browser.newContext();
+      await context2.addInitScript(HOSTILE_ENV);
+      const page2 = await context2.newPage();
       await page2.goto(`${srv.base}/r/lobby`, { waitUntil: 'domcontentloaded' });
       await page2.waitForFunction(
         () => Number(document.getElementById('presence')?.textContent) >= 2,
@@ -195,6 +209,7 @@ for (const engineName of ['firefox', 'chromium']) {
         null,
         { timeout: 10_000 },
       );
+      await context2.close();
     } finally {
       await browser.close();
       await srv.stop();

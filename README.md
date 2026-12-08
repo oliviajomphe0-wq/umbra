@@ -156,15 +156,18 @@ live in `~/.umbra/tor/` on the phone. Wipe everything by deleting the `umbra` fo
   and form post alike) — there is no downgrade path. The lobby is the only plaintext space.
 - **Invite** — the room header's *Copy invite* button copies the full link, key included.
   Anyone with the link can read and write. Anyone without the key sees ciphertext.
-- **Identity** — no accounts. Private-room sessions get a server-assigned `adjective-noun`
-  handle and a color dot; lobby sessions use your chosen nickname. Both exist only in
-  memory/tab storage and disappear with the socket/page.
-- **Presence** — the header shows "N present" (live WebSocket clients plus no-JS posters seen in
-  the last two minutes).
+- **Identity** — no accounts. A random session token (HttpOnly `SameSite=Strict` cookie scoped
+  to the room path, `sessionStorage` sid as fallback) owns your nickname, color, moderator
+  state, mute and ban. Nothing is tied to a connection, so dropped requests change nothing.
+- **Presence** — last-seen timestamps, refreshed by any poll or send: **active** (< 90 s),
+  **idle** (< 6 h, shown dimmed), then **gone** (removed after 6 h, configurable). The header
+  "N present" counts active + idle. There are no join/leave broadcasts.
+- **Transport** — plain HTTP long-polling (`GET /r/<slug>/poll` holds up to 25 s and returns
+  the moment something changes). No WebSocket is used or required, so it behaves like a
+  stateless HTTP chat over Tor.
 - **Ephemerality** — messages expire 24 hours after they arrive; a sweeper runs every minute.
-  The service keeps at most 500 messages per room and 200 rooms. Rooms with no connected
-  clients and no activity for 24 hours are evicted entirely, and WebSocket connections are
-  capped globally (500 by default) as well as per room (64).
+  The service keeps at most 500 messages per room and 200 rooms. Rooms with no sessions and
+  no activity for 24 hours are evicted entirely.
 
 Rooms joined from the sidebar are just the slug — no key — so they open locked. Paste the
 invite link (or the `#k=…` value) into the unlock box to read and write.
@@ -179,8 +182,8 @@ and shows it **exactly once**, in a private moderator link ending in `#mod=…`:
   leaves `#mod=` out, so sharing invites never shares moderation.
 - With JavaScript off, creation shows a one-time page with the moderator link instead.
 
-The fragment is never sent to the server in a URL; the browser presents the token over the
-WebSocket (`auth-mod`) and the server verifies it against the stored **sha256 hash** — the
+The fragment is never sent to the server in a URL; the browser presents the token in a
+`POST /r/<slug>/mod` body and the server verifies it against the stored **sha256 hash** — the
 plaintext token is never stored. If you lose the moderator link there is no recovery: the
 room simply has no moderator until it expires. Anyone holding the link *is* the moderator,
 so treat it like a password.
@@ -189,22 +192,19 @@ Moderators get a server-stamped **MODERATOR** badge (accent pill + shield) next 
 handle, in the member list and the header, plus a toolbar with:
 
 - delete any message by id (users see “message removed by moderator”) — works on ciphertext,
-- kick / mute / ban a member (bans are by per-connection session id, never IP),
+- kick / mute / ban a member (bans are by session token, never IP),
 - lock the room, clear all messages, close the room, set a pinned notice.
 
-Every action is re-checked server-side against the verified connection; client-supplied
-“role” fields are ignored, and the handle `moderator` (and look-alikes) can never be chosen
-or assigned. In the no-JS fallback, paste the token into the optional moderator-token field
-to post with the badge; the full toolbar needs the JS client.
+Every action is authorized by the token alone and applied to the target's session token;
+client-supplied “role” fields are ignored, and the handle `moderator` (and look-alikes) can
+never be chosen or assigned. Clients learn the result from their next poll. In the no-JS
+fallback, paste the token into the optional moderator-token field to post with the badge;
+the full toolbar needs the JS client.
 
-Reloads never create rooms and never change your identity: room pages only reload the
-current room (JS mode uses the WebSocket exclusively — the auto-refresh meta tag exists
-only inside `<noscript>`). The JS client keeps the moderator token, room key and assigned
-handle in tab-scoped `sessionStorage` and re-authenticates over the WebSocket after every
-reconnect, presenting its previous handle so the server re-assigns the same one. In no-JS
-mode the header refresh carries `?h=…&c=…`, and posting once with the token sets the
-room-scoped HttpOnly session cookie described under “JavaScript-off fallback” — moderator
-rights survive refreshes with the token never appearing in any server-visible URL.
+Reloads never create rooms and never change your identity: JS mode uses long-polling
+exclusively (the auto-refresh meta tag exists only inside `<noscript>`), and the session
+token survives reloads via the cookie. The client keeps the moderator token, room key and
+last handle in tab-scoped `sessionStorage`.
 
 **Instance admin (optional, off by default).** Set `UMBRA_ADMIN_TOKEN_HASH` to the sha256 hex
 of an operator-chosen token and that token moderates *every* room on the instance:
@@ -260,7 +260,7 @@ portable copy. Losing both loses the room's history for you.
 ### JavaScript-off fallback (Tor Browser "Safest")
 
 With JS disabled there is no WebCrypto, so the fallback is a server-rendered page with a plain
-`POST` form and a 15-second meta refresh. That form can only post to the **lobby** — private
+`POST` form and a 20-second meta refresh (`UMBRA_NOJS_REFRESH_S` to change it). That form can only post to the **lobby** — private
 rooms reject plaintext server-side, so JS-off users get placeholders there and should use the
 lobby or turn JS back on. **Lobby messages are unencrypted and visible to the server and to
 every visitor.** The page renders a `<noscript>` warning saying exactly this; use Standard
@@ -290,15 +290,15 @@ the token.
 | No access logs | Fastify runs with `logger: false`, request logging disabled; socket errors are swallowed |
 | No IP handling | The app never reads or stores client IPs; behind Tor they are proxy addresses anyway |
 | Health endpoint isolation | `/health` runs on loopback port 3001 inside the `app` container only; Tor forwards just `80 -> app:3000`, so health is unreachable via the onion service (and `/health` on the public port returns 404) |
-| No cookies / storage (one scoped exception) | Normally nothing is stored: no `Set-Cookie`, no `localStorage` of content; keys live in the URL fragment plus tab-scoped `sessionStorage` (JS mode). The single cookie in the system is the no-JS moderator session (`umbra_mod`, HttpOnly, room-scoped path, random id — never the token), needed to keep moderator rights across refreshes without putting the token in a server-visible URL |
+| No cookies / storage (two scoped exceptions) | Session identity is a random HttpOnly `SameSite=Strict` cookie scoped to the room path (`umbra_sid`; a `sessionStorage` sid is the fallback when cookies are blocked). The no-JS moderator session is the second (`umbra_mod`, random id, never the token). No content is ever stored client-side beyond the URL fragment and tab-scoped `sessionStorage` |
 | No analytics / CDNs / external requests | Inter and JetBrains Mono are self-hosted woff2; all CSS/JS is local |
 | Strict headers | CSP `default-src 'self'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'`, `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`, `Permissions-Policy`, COOP, `X-Frame-Options: DENY` |
 | XSS | Rendered text uses `textContent` only, never `innerHTML`; server templates escape every interpolation |
-| Rate limiting | Token bucket per socket: 3 msg/s sustained, burst 6; 30 strikes closes the socket; max 2,000 chars per message |
-| Capacity limits | 64 concurrent WS participants per room, 500 global WS connections, 500 messages per room, 200 rooms (further creation gets 503), rooms idle >24h evicted, 60 new rooms per minute |
-| Moderation without accounts | Per-room moderator token (32 random bytes) shown once as a `#mod=` fragment link; server stores only its sha256 hash, verifies it in-band over WS/POST, and stamps the MODERATOR badge itself. Client-supplied roles are ignored; the handle `moderator` is reserved. Optional instance admin via `UMBRA_ADMIN_TOKEN_HASH` (unset = off) |
-| Presence abuse | No-JS posters leave presence after two minutes |
-| Session stability | Identity keyed by client session id (never socket): reconnect replaces the old socket and keeps nickname/color/mod state; 15s grace before a leave is broadcast; server ping every 20s, 2 missed pongs terminates; client keepalive + 45s silence watchdog; versioned presence (clients ignore stale versions); jittered reconnect backoff |
+| Rate limiting | Token bucket per session: 3 msg/s sustained, burst 6; max 2,000 chars per message; sends are idempotent per client id |
+| Capacity limits | 500 messages per room, 200 rooms (further creation gets 503), rooms idle >24h evicted, 60 new rooms per minute, long-poll waiters capped |
+| Moderation without accounts | Per-room moderator token (32 random bytes) shown once as a `#mod=` fragment link; server stores only its sha256 hash, verifies it on `POST /mod`, and stamps the MODERATOR badge itself. Client-supplied roles are ignored; the handle `moderator` is reserved. Optional instance admin via `UMBRA_ADMIN_TOKEN_HASH` (unset = off) |
+| Presence without connections | Last-seen per session token: active < 90 s, idle < 6 h (dimmed), gone after 6 h (configurable). Count = active + idle; no join/leave broadcasts to flap |
+| Stateless transport | HTTP long-polling only (`UMBRA_POLL_MS`, 25 s hold): a dropped or failed request changes nothing; clients retry with jittered backoff; message ids are monotonic per room so nothing is lost or duplicated |
 
 ---
 
@@ -308,13 +308,17 @@ the token.
 | --- | --- | --- |
 | `GET` | `/` | redirect to the public lobby (`/r/lobby`) |
 | `GET` | `/welcome` | landing page + room directory |
-| `GET` | `/r/:slug` | room page (JS client; server-rendered fallback) |
+| `GET` | `/r/:slug` | room page (JS client; server-rendered no-JS fallback) |
+| `GET` | `/r/:slug/poll` | **long-poll** transport: `since=<message id>&v=<state version>&sid=<session>`; holds up to 25 s, returns on change |
+| `POST` | `/r/:slug/send` | send a message (`{ cid, m }` JSON, or form fields for no-JS); idempotent per `cid` |
+| `POST` | `/r/:slug/nick` | change the lobby nickname of *this* session |
+| `POST` | `/r/:slug/mod` | moderator actions (`{ token, action, ... }`); results arrive via poll |
 | `POST` | `/rooms` | create room from a plain form |
 | `POST` | `/api/rooms` | create room from JS (`{ "slug": "..." }`) |
-| `POST` | `/r/:slug/post` | no-JS plaintext fallback |
 | `GET` | `/api/circuit` | current onion address for the sidebar |
 | `GET` | `:3001/health` | liveness **inside the app container only** (loopback port 3001; not forwarded by Tor, 404 on the public port) |
-| `WS` | `/ws?room=:slug` | ciphertext relay |
+
+There is no WebSocket endpoint: the lobby and rooms work with no WebSocket support at all.
 
 `/health` is not reachable through the onion service at all. It exists on loopback port 3001
 inside the container for the Docker healthcheck and local `docker compose exec` checks:
@@ -427,15 +431,17 @@ it until it appears.
 ### Tests
 
 ```bash
-npm test            # integration tests: health-port isolation, TTL expiry,
-                    # rate limiting, fragment-key isolation, room/WS caps, idle eviction,
-                    # moderator auth/forgery, privileges, reserved handles, instance admin
+npm test            # integration tests over real HTTP: health isolation, TTL expiry,
+                    # rate limiting + idempotent sends, fragment-key isolation, room caps,
+                    # moderator auth/forgery/privileges, nickname ownership, dropped
+                    # requests, 5 clients with random failures (no lost/duplicated
+                    # messages), fake-clock 2h disappearance, idle stability
 npm run test:backup # age backup/restore round-trip with a stubbed docker
                     # (needs: age, util-linux `script`)
 ```
 
 The integration tests spawn the real server on ephemeral ports, so they exercise the actual
-HTTP/WebSocket paths rather than reimplementations of them.
+HTTP paths (long-poll, send, nick, mod) rather than reimplementations of them.
 
 ```bash
 npm run test:browser # headless Firefox + Chromium: lobby renders and joins presence with
@@ -444,10 +450,12 @@ npm run test:browser # headless Firefox + Chromium: lobby renders and joins pres
                      # (needs once: npm i -D playwright && npx playwright install firefox chromium)
 ```
 
-The integration suite also covers session stability: half-open sockets killed by the
-heartbeat, rapid reconnects, five clients with random drops, two-tab takeover, and a 2-minute
-idle run (set `UMBRA_IDLE_MS` to shorten it). Timings are tunable via `UMBRA_PING_MS`,
-`UMBRA_GRACE_MS`, `UMBRA_TTL_MS`, `UMBRA_ROOM_IDLE_MS`, `UMBRA_MAX_ROOMS` and `UMBRA_MAX_WS`.
+The suite also covers transport stability: dropped/aborted long-polls under Tor-like latency,
+five clients with random failures never losing or duplicating messages, a fake-clock 2-hour
+disappearance returning with the same nickname, and an idle run with no presence flapping
+(5 minutes by default; set `UMBRA_IDLE_MS` to shorten it). Timings are tunable via
+`UMBRA_POLL_MS`, `UMBRA_ACTIVE_MS`, `UMBRA_GONE_MS`, `UMBRA_TTL_MS`, `UMBRA_ROOM_IDLE_MS`,
+`UMBRA_MAX_ROOMS`, `UMBRA_NOJS_REFRESH_S` and `UMBRA_TEST_CLOCK`.
 
 ---
 
@@ -497,11 +505,16 @@ knowing which is which matters more than the marketing version.
   traffic and later obtains the key can decrypt that room's history (bounded by the 24h TTL
   only for what the *server* kept, not for what an observer recorded).
 - **Impersonation.** There are no accounts, so there is nothing to authenticate against. In
-  encrypted mode the server assigns a fresh handle per socket, but handles prove nothing; in
+  encrypted mode the server assigns a handle per session, but handles prove nothing; in
   the plaintext fallback anyone can submit any handle at all. Content, not identity, is the
   only signal — and anyone with the invite link is a full participant. The one exception is
   the MODERATOR badge: the server stamps it only after verifying a token hash, and the handle
   `moderator` itself is reserved so nobody can fake the look of it.
+- **Session-token theft.** Your presence, nickname, mute and ban status hang off a bearer
+  cookie (`umbra_sid`). Someone who can read that cookie (malware, a shared device, a copied
+  browser profile) can act as you until it expires; there is no second factor. Clearing it
+  gives you a fresh anonymous identity, which also means moderation bans are best-effort
+  against anyone willing to reset their identity.
 - **Moderator token loss (and theft).** Moderation rights are a bearer secret with no reset:
   lose the `#mod=…` link and that room has no moderator until it expires (there is no
   “forgot password” flow to abuse). Conversely, anyone who obtains the link — browser
@@ -528,8 +541,13 @@ knowing which is which matters more than the marketing version.
   12 random characters, so they are not trivially guessable, but "knowing the address" should
   not be treated as secrecy for a room's existence.
 - **Availability attacks.** Caps and PoW defenses raise the cost of flooding; they do not
-  prevent a determined attacker from exhausting sockets, rooms, or bandwidth, or from simply
-  knocking the host offline.
+  prevent a determined attacker from exhausting sessions, rooms, or bandwidth, or from
+  simply knocking the host offline. Long-polling trades a persistent socket for many held
+  HTTP requests; the waiter caps bound that, but each held poll still occupies a connection.
+- **Polling metadata.** Long-poll request timing reveals activity to the service operator
+  (and to anyone who can observe the connection): a request returning early means something
+  happened in the room. This is the same class of leak as any relay, but HTTP polling makes
+  request cadence more visible than a single long-lived stream.
 - **Tor itself.** Protection inherits Tor's assumptions (notably against end-to-end
   correlation by a global observer) and Tor Browser's correctness. An outdated or
   malicious client undermines everything above it.
