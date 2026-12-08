@@ -625,6 +625,18 @@
   async function appendMessage(message) {
     removeEmpty();
 
+    if (message.kind === 'system') {
+      const sys = document.createElement('article');
+      sys.className = 'msg is-system';
+      sys.dataset.id = message.id;
+      const line = document.createElement('p');
+      line.className = 'sys-line';
+      line.textContent = String(message.text || '');
+      sys.append(line);
+      inner.append(sys);
+      return;
+    }
+
     const article = document.createElement('article');
     article.className = message.kind === 'removed' ? 'msg is-removed' : 'msg';
     article.dataset.id = message.id;
@@ -694,7 +706,7 @@
     }
 
     article.append(avatar, main);
-    if (state.isMod && message.kind !== 'removed') addDeleteButton(article);
+    if (state.isMod && message.kind !== 'removed' && message.kind !== 'system') addDeleteButton(article);
     inner.append(article);
   }
 
@@ -802,8 +814,12 @@
     for (const member of state.members) {
       const chip = document.createElement('span');
       const isAway = member.state === 'away';
-      chip.className = `${member.mod ? 'member-chip is-mod' : 'member-chip'}${isAway ? ' is-away' : ''}`;
-      if (isAway) chip.title = 'away \u2014 seen in the last 10 minutes, not active now';
+      const isIdle = member.state === 'idle';
+      const isJoined = member.state === 'joined';
+      chip.className = `${member.mod ? 'member-chip is-mod' : 'member-chip'}${isAway ? ' is-away' : ''}${isIdle ? ' is-idle' : ''}${isJoined ? ' is-joined' : ''}`;
+      if (isAway) chip.title = 'away \u2014 tab hidden or quiet for a minute or more';
+      else if (isIdle) chip.title = 'idle \u2014 here but no interaction for 2+ minutes';
+      else if (isJoined) chip.title = 'just joined';
 
       const dot = document.createElement('span');
       dot.className = `avatar dot-${Number(member.color) || 0}`;
@@ -814,11 +830,12 @@
       name.textContent = String(member.handle || 'unknown');
 
       chip.append(dot, name);
-      if (isAway) {
+      const stateTagText = isJoined ? 'new' : isIdle ? 'idle' : isAway ? 'away' : '';
+      if (stateTagText) {
         const tag = document.createElement('span');
-        tag.className = 'away-tag';
-        tag.title = 'away \u2014 seen in the last 10 minutes, not active now';
-        tag.textContent = 'away';
+        tag.className = isJoined ? 'state-tag is-new-tag' : isAway ? 'state-tag away-tag' : 'state-tag';
+        tag.title = chip.title;
+        tag.textContent = stateTagText;
         chip.append(tag);
       }
       if (member.mod) chip.append(createModBadge());
@@ -926,11 +943,30 @@
   }
 
   // --- HTTP transport: long-polling, no WebSocket ---------------------------
-  function pollUrl() {
+  // Interaction is reported as a throttled flag (at most once per 15s),
+  // piggybacked on the next poll together with tab visibility. The server
+  // derives the state; the client never sets it.
+  let pendingActivity = false;
+  let lastActivityMark = 0;
+  function markActivity() {
+    const t = Date.now();
+    if (t - lastActivityMark >= 15_000) {
+      pendingActivity = true;
+      lastActivityMark = t;
+    }
+  }
+  for (const ev of ['pointerdown', 'keydown', 'touchstart', 'wheel', 'input']) {
+    window.addEventListener(ev, markActivity, { passive: true });
+  }
+  window.addEventListener('scroll', markActivity, { passive: true });
+
+  function pollUrl(withActivity) {
     const parts = [`since=${encodeURIComponent(String(state.cursor))}`, `v=${encodeURIComponent(String(state.version))}`];
     if (state.sid) parts.push(`sid=${encodeURIComponent(state.sid)}`);
     if (state.handle) parts.push(`${isLobby ? 'nick' : 'h'}=${encodeURIComponent(state.handle)}`);
     if (Number.isInteger(state.savedColor)) parts.push(`c=${state.savedColor}`);
+    parts.push(`vis=${document.visibilityState === 'hidden' ? '0' : '1'}`);
+    if (withActivity) parts.push('act=1');
     return `/r/${slug}/poll?${parts.join('&')}`;
   }
 
@@ -952,8 +988,10 @@
       }
     }, 35_000);
 
+    const sentActivity = pendingActivity;
+    pendingActivity = false;
     try {
-      const res = await fetch(pollUrl(), {
+      const res = await fetch(pollUrl(sentActivity), {
         cache: 'no-store',
         credentials: 'same-origin',
         ...(controller ? { signal: controller.signal } : {}),
@@ -972,6 +1010,7 @@
       setConn('live', 'connected');
       schedulePoll(0); // long-poll returned: go again immediately
     } catch {
+      if (sentActivity) pendingActivity = true;
       // A failed request changes nothing: identity and presence live on the
       // server, keyed by the session token.
       setConn('down', 'retrying');
@@ -1387,7 +1426,9 @@
 
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'hidden') {
-      sendLeaveBeacon();
+      // Away, not gone: report vis=0 on the next poll promptly. The beacon
+      // leave is reserved for pagehide/unload.
+      schedulePoll(0);
     } else if (document.visibilityState === 'visible') {
       state.retry = 0;
       schedulePoll(0);

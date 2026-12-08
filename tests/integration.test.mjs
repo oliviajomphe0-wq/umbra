@@ -864,7 +864,7 @@ test('5 clients with random failures: no lost or duplicated messages', async () 
         if (Number.isFinite(Number(data.v))) version = Number(data.v);
         let gotNew = false;
         for (const m of data.messages || []) {
-          if (m.kind === 'removed') continue;
+          if (m.kind === 'removed' || m.kind === 'system') continue;
           if (!ids.has(m.id)) {
             ids.add(m.id);
             gotNew = true;
@@ -873,9 +873,11 @@ test('5 clients with random failures: no lost or duplicated messages', async () 
         }
         if (!gotNew) idle += 1;
       }
-      assert.equal(ids.size, expectedTotal, `client must see all ${expectedTotal} messages`);
-      // And the ids are the contiguous sequence: no gaps, no duplicates.
-      assert.deepEqual([...ids].sort((x, y) => x - y), Array.from({ length: expectedTotal }, (_, i) => i + 1));
+      assert.equal(ids.size, expectedTotal, `client must see all ${expectedTotal} user messages`);
+      // User-message ids are unique and gap-free among themselves (system
+      // join lines share the same monotonic sequence and shift the ids).
+      const sorted = [...ids].sort((x, y) => x - y);
+      assert.ok(sorted.every((id, i) => i === 0 || id > sorted[i - 1]), 'no duplicate message ids');
     }
   } finally {
     await srv.stop();
@@ -885,81 +887,166 @@ test('5 clients with random failures: no lost or duplicated messages', async () 
 // ---------------------------------------------------------------------------
 // Two-hour disappearance (fake clock): nickname intact, then gone
 // ---------------------------------------------------------------------------
-test('presence thresholds: active -> away (labelled) -> gone, with explicit leave', async () => {
-  // Fake clock + real thresholds: active <60s, away <10min, gone after 10min.
+test('five presence states derive from timestamps (joined/active/idle/away/left)', async () => {
   const srv = await startServer({ UMBRA_TEST_CLOCK: '1', UMBRA_SWEEP_MS: '100' });
   try {
     const a = httpClient(srv.base, 'lobby');
-    const observer = httpClient(srv.base, 'lobby');
-    await a.page('/r/lobby');
-    await observer.page('/r/lobby');
-    assert.equal((await a.nick('threshold-user')).data.ok, true);
+    const obs = httpClient(srv.base, 'lobby');
+    const aPage = await a.page('/r/lobby');
+    await obs.page('/r/lobby');
+    const joinedHandle = aPage.html.match(/name="handle" value="([^"]+)"/)[1];
+    assert.equal((await a.nick('state-user')).data.ok, true);
+    const memberOf = (poll, handle) => poll.data.presence.members.find((m) => m.handle === handle);
 
-    let poll = await observer.poll({ since: 0, v: -1 });
-    assert.equal(poll.data.presence.n, 2, 'both active');
+    // JUST JOINED (first 30s), with a system join line.
+    let poll = await a.poll({ since: 0, v: -1, qs: '&vis=1&act=1' });
+    assert.equal(memberOf(poll, 'state-user').state, 'joined');
+    assert.ok(
+      poll.data.messages.some((m) => m.kind === 'system' && m.text === `${joinedHandle} joined`),
+      'join notice carries the assigned nickname',
+    );
 
-    // 61 seconds of silence: a is away — counted separately, dimmed+labelled.
-    await srv.advanceClock(61 * 1000);
-    poll = await observer.poll({ since: 0, v: -1 });
-    assert.equal(poll.data.presence.n, 1, 'here = active only');
+    // ACTIVE once the joined window passes and interaction is fresh.
+    await srv.advanceClock(31 * 1000);
+    poll = await a.poll({ since: 0, v: -1, qs: '&vis=1&act=1' });
+    assert.equal(memberOf(poll, 'state-user').state, 'active');
+
+    // IDLE: still polling (visible) but no interaction for 2+ minutes.
+    await srv.advanceClock(121 * 1000);
+    await a.poll({ since: 0, v: -1, qs: '&vis=1' });
+    poll = await obs.poll({ since: 0, v: -1 });
+    assert.equal(memberOf(poll, 'state-user').state, 'idle');
+    assert.equal(poll.data.presence.n, 2, 'idle counts as here');
+    const html = (await obs.page('/r/lobby')).html;
+    assert.ok(html.includes('>idle<'), 'idle members carry a text label');
+    assert.ok(html.includes('is-idle'));
+
+    // AWAY via hidden tab report.
+    await a.poll({ since: 0, v: -1, qs: '&vis=0' });
+    poll = await obs.poll({ since: 0, v: -1 });
+    assert.equal(memberOf(poll, 'state-user').state, 'away');
     assert.equal(poll.data.presence.away, 1);
-    const awayMember = poll.data.presence.members.find((m) => m.handle === 'threshold-user');
-    assert.equal(awayMember.state, 'away');
-    const html = (await observer.page('/r/lobby')).html;
-    assert.ok(html.includes('away-tag'), 'away members carry a text label, not colour alone');
-    assert.ok(html.includes('>away<'));
-    assert.match(html, /id="presence-away"[^>]*>\+1 away</);
 
-    // a returns within the away window: nickname intact, active again.
-    const back = await a.poll({ since: 0, v: -1 });
-    assert.equal(back.data.you.handle, 'threshold-user');
-    assert.equal(back.data.presence.members.find((m) => m.handle === 'threshold-user').state, 'active');
+    // AWAY via silence: a second client that simply stops polling.
+    const b = httpClient(srv.base, 'lobby');
+    await b.page('/r/lobby');
+    assert.equal((await b.nick('quick-user')).data.ok, true);
+    await srv.advanceClock(61 * 1000);
+    poll = await obs.poll({ since: 0, v: -1 });
+    assert.equal(memberOf(poll, 'quick-user').state, 'away');
 
-    // Explicit beacon leave: gone from listings immediately...
-    assert.equal((await a.leave()).status, 200);
-    poll = await observer.poll({ since: 0, v: -1 });
-    assert.ok(!poll.data.presence.members.some((m) => m.handle === 'threshold-user'), 'leave hides immediately');
-    assert.equal(poll.data.presence.n, 1);
+    // Explicit leave hides immediately; resuming inside grace cancels it and
+    // announces nothing (no leave, then no second join).
+    assert.equal((await b.leave()).status, 200);
+    poll = await obs.poll({ since: 0, v: -1 });
+    assert.equal(memberOf(poll, 'quick-user'), undefined);
+    const resumed = await b.poll({ since: 0, v: -1, qs: '&vis=1' });
+    assert.equal(resumed.data.you.handle, 'quick-user');
+    poll = await obs.poll({ since: 0, v: -1 });
+    assert.ok(memberOf(poll, 'quick-user'), 'quick resume is present again');
+    assert.ok(
+      !poll.data.messages.some((m) => m.text === 'quick-user left'),
+      'no leave notice for a quick resume',
+    );
 
-    // ...but resuming inside the grace window cancels it, nickname intact.
-    const resumed = await a.poll({ since: 0, v: -1 });
-    assert.equal(resumed.data.you.handle, 'threshold-user');
-    poll = await observer.poll({ since: 0, v: -1 });
-    assert.ok(poll.data.presence.members.some((m) => m.handle === 'threshold-user'), 'resume cancels the leave');
-
-    // Leave again, let the grace expire: the record is deleted for good.
-    await a.leave();
+    // LEFT for good: leave, let grace expire (sweeper deletes + announces).
+    await b.leave();
     await srv.advanceClock(21 * 1000);
     await waitFor(async () => {
-      const h = await srv.health();
-      return h.sessions === 1; // only the observer remains
-    }, 8000, 'left session pruned after grace');
-    const fresh = await a.poll({ since: 0, v: -1 });
-    assert.notEqual(fresh.data.you.handle, 'threshold-user', 'after grace the old identity is gone');
+      const p = await obs.poll({ since: 0, v: -1 });
+      return p.data.messages.some((m) => m.kind === 'system' && m.text === 'quick-user left');
+    }, 8000, 'leave notice after grace expiry');
   } finally {
     await srv.stop();
   }
 });
 
-test('past 10 minutes of silence a session is gone even without a leave', async () => {
+test('interaction flag is throttled and forged state params are ignored', async () => {
   const srv = await startServer({ UMBRA_TEST_CLOCK: '1', UMBRA_SWEEP_MS: '100' });
   try {
     const a = httpClient(srv.base, 'lobby');
-    const observer = httpClient(srv.base, 'lobby');
+    const obs = httpClient(srv.base, 'lobby');
     await a.page('/r/lobby');
-    await observer.page('/r/lobby');
-    assert.equal((await a.nick('silent-user')).data.ok, true);
+    await obs.page('/r/lobby');
+    assert.equal((await a.nick('forge-user')).data.ok, true);
+    const stateOf = async () => {
+      const p = await obs.poll({ since: 0, v: -1 });
+      return p.data.presence.members.find((m) => m.handle === 'forge-user')?.state;
+    };
 
+    await srv.advanceClock(31 * 1000);
+    await a.poll({ since: 0, v: -1, qs: '&vis=1&act=1' }); // accepted interaction
+    assert.equal(await stateOf(), 'active');
+
+    // Spam 10s later (inside the 15s throttle) plus a forged state param:
+    // neither may extend the interaction window or set the state directly.
+    await srv.advanceClock(10 * 1000);
+    await a.poll({ since: 0, v: -1, qs: '&vis=1&act=1&state=away' });
+    assert.equal(await stateOf(), 'active');
+
+    // 121s after the *accepted* interaction a is idle, proving the spam at
+    // +10s was ignored (had it counted, a would still be active).
+    await srv.advanceClock(111 * 1000);
+    await a.poll({ since: 0, v: -1, qs: '&vis=1&state=active' });
+    assert.equal(await stateOf(), 'idle');
+  } finally {
+    await srv.stop();
+  }
+});
+
+test('no-JS clients fall back to polling-based active/away', async () => {
+  const srv = await startServer({ UMBRA_TEST_CLOCK: '1', UMBRA_SWEEP_MS: '100' });
+  try {
+    const nojs = httpClient(srv.base, 'lobby');
+    const obs = httpClient(srv.base, 'lobby');
+    const page = await nojs.page('/r/lobby');
+    await obs.page('/r/lobby');
+    const handle = page.html.match(/name="handle" value="([^"]+)"/)[1];
+    const stateOf = async () => {
+      const p = await obs.poll({ since: 0, v: -1 });
+      return p.data.presence.members.find((m) => m.handle === handle)?.state;
+    };
+
+    // Polling (page refresh) with no activity signal: active, never idle.
+    await nojs.poll({ since: 0, v: -1 });
+    assert.ok(['joined', 'active'].includes(await stateOf()));
+    await srv.advanceClock(61 * 1000);
+    assert.equal(await stateOf(), 'away', 'no poll for 60s => away');
+    await nojs.poll({ since: 0, v: -1 });
+    assert.equal(await stateOf(), 'active', 'polling again => active (no idle without a signal)');
+
+    // Silence past the gone threshold removes the session entirely.
     await srv.advanceClock(10 * 60 * 1000 + 1000);
-    await observer.poll({ since: 0, v: -1 }); // observer touches itself at the new time
+    await waitFor(async () => (await stateOf()) === undefined, 8000, 'silent session removed after 10 minutes');
+  } finally {
+    await srv.stop();
+  }
+});
+
+test('system notices are rate-limited to one per person per 30s', async () => {
+  const srv = await startServer({ UMBRA_TEST_CLOCK: '1', UMBRA_SWEEP_MS: '100' });
+  try {
+    const obs = httpClient(srv.base, 'lobby');
+    await obs.page('/r/lobby');
+    const a = httpClient(srv.base, 'lobby');
+    await a.page('/r/lobby');
+    assert.equal((await a.nick('flap-user')).data.ok, true);
+    await obs.poll({ since: 0, v: -1 }); // let the join notice land
+
+    // Leave for good (grace expiry announces it), then rejoin immediately:
+    // the second join notice inside 30s must be suppressed.
+    await a.leave();
+    await srv.advanceClock(21 * 1000);
     await waitFor(async () => {
-      const h = await srv.health();
-      return h.sessions === 1;
-    }, 8000, 'silent session pruned after 10 minutes');
-    const poll = await observer.poll({ since: 0, v: -1 });
-    assert.equal(poll.data.presence.n, 1);
-    assert.equal(poll.data.presence.away, 0, 'gone sessions are never counted');
-    assert.ok(!poll.data.presence.members.some((m) => m.handle === 'silent-user'));
+      const p = await obs.poll({ since: 0, v: -1 });
+      return p.data.messages.some((m) => m.text === 'flap-user left');
+    }, 8000, 'leave notice');
+
+    const rejoined = await a.poll({ since: 0, v: -1, qs: '&nick=flap-user&vis=1' });
+    assert.equal(rejoined.data.you.handle, 'flap-user');
+    const poll = await obs.poll({ since: 0, v: -1 });
+    const joins = poll.data.messages.filter((m) => m.text === 'flap-user joined');
+    assert.equal(joins.length, 0, 'rejoin within 30s of the leave notice is not announced');
   } finally {
     await srv.stop();
   }

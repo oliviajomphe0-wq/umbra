@@ -51,11 +51,17 @@ const POLL_MS = envInt('UMBRA_POLL_MS', 25 * 1000);        // max hold per poll
 const POLL_RETRY_MS = 1000;                                // client base backoff
 const NOJS_REFRESH_S = envInt('UMBRA_NOJS_REFRESH_S', 20); // meta refresh interval
 
-// Presence is last-seen based: active < 60s, away < 10min, then gone.
-// An explicit beacon leave hides a session immediately (20s to resume).
-const ACTIVE_MS = envInt('UMBRA_ACTIVE_MS', 60 * 1000);
+// Presence states, derived server-side from timestamps only (the client can
+// never set its own state): joined <30s, active = interacted <2min and tab
+// visible, idle = polling but no interaction for 2min+, away = tab hidden or
+// no poll for 60s+, left = beacon leave or 10min silence (removed).
+const JOINED_MS = envInt('UMBRA_JOINED_MS', 30 * 1000);
+const ACTIVE_MS = envInt('UMBRA_ACTIVE_MS', 2 * 60 * 1000);   // interaction window
+const AWAY_SILENCE_MS = envInt('UMBRA_AWAY_MS', 60 * 1000);   // no poll this long => away
 const GONE_MS = envInt('UMBRA_GONE_MS', 10 * 60 * 1000);
 const LEAVE_GRACE_MS = envInt('UMBRA_LEAVE_GRACE_MS', 20 * 1000);
+const ACTIVITY_THROTTLE_MS = 15 * 1000; // server-side cap on activity flips
+const NOTICE_MIN_MS = envInt('UMBRA_NOTICE_MIN_MS', 30 * 1000);
 const COOKIE_MAX_AGE = envInt('UMBRA_COOKIE_MAX_AGE', 24 * 60 * 60);
 
 const SLUG_RE = /^[a-z0-9]{12}$/;
@@ -110,6 +116,7 @@ function createRoom(slug, kind = 'private') {
     waiters: new Set(),  // held long-poll requests
     stateVersion: 0,     // bumps on presence/nick/mod/lock/notice changes
     clearCount: 0,       // increments when a moderator clears history
+    noticeTimes: new Map(), // handle-lower -> last system-notice timestamp
     handles: new Set(),
     posters: new Map(), // handle -> { ts, color, mod } (no-JS posters)
     // Moderator state lives on sessions (session.isMod + expiry), granted only
@@ -363,11 +370,32 @@ function presenceState(lastSeen, t = now()) {
   return 'gone';
 }
 
-// A session that beacon-left is gone from listings right away, but the record
-// survives for LEAVE_GRACE_MS so a quick resume cancels the leave.
+// Full five-state derivation for a session. Timestamps only: joinedAt (first
+// handle), lastSeen (any request), lastActiveAt (throttled interaction flag
+// or a send), visible (last reported tab visibility), leftAt (beacon leave).
 function sessionPresenceState(session, t = now()) {
-  if (session.leftAt != null && t - session.leftAt < LEAVE_GRACE_MS) return 'gone';
-  return presenceState(session.lastSeen, t);
+  if (session.leftAt != null) return 'gone'; // hidden now; record kept for grace
+  const seenAge = t - session.lastSeen;
+  if (seenAge >= GONE_MS) return 'gone';
+  if (session.visible === false) return 'away';
+  if (session.joinedAt != null && t - session.joinedAt < JOINED_MS) return 'joined';
+  if (seenAge >= AWAY_SILENCE_MS) return 'away';
+  if (!session.hasActivitySignal) {
+    // No-JS / poll-only fallback: polling itself counts as activity.
+    return 'active';
+  }
+  const interactAge = t - (session.lastActiveAt ?? session.lastSeen);
+  return interactAge < ACTIVE_MS ? 'active' : 'idle';
+}
+
+// No-JS posters have no activity signal: joined briefly, then active while
+// recent, away after a minute of silence, gone after GONE_MS.
+function posterPresenceState(poster, t = now()) {
+  const age = t - (poster?.ts ?? 0);
+  if (age >= GONE_MS) return 'gone';
+  if (poster?.joinedAt != null && t - poster.joinedAt < JOINED_MS) return 'joined';
+  if (age >= AWAY_SILENCE_MS) return 'away';
+  return 'active';
 }
 
 // Every unique member with its presence state. Sessions are keyed by session
@@ -391,11 +419,8 @@ function presentMembers(room, { includeSid = false } = {}) {
     });
   }
   for (const [handle, poster] of room.posters) {
-    const s = presenceState(poster?.ts ?? 0, t);
-    if (s === 'gone') {
-      room.posters.delete(handle);
-      continue;
-    }
+    const s = posterPresenceState(poster, t);
+    if (s === 'gone') continue;
     if (seen.has(handle)) continue;
     seen.add(handle);
     members.push({
@@ -416,13 +441,13 @@ function presenceCounts(room) {
   let away = 0;
   for (const member of presentMembers(room)) {
     if (member.state === 'away') away += 1;
-    else here += 1;
+    else here += 1; // joined + active + idle
   }
   return { here, away };
 }
 
 function presenceOf(room) {
-  // Header count = active ("here") only. Away is reported separately.
+  // Header count = joined + active + idle. Away is reported separately.
   return presenceCounts(room).here;
 }
 
@@ -448,7 +473,7 @@ function roomSummaries() {
       return b.lastActivity - a.lastActivity;
     })
     .slice(0, 24)
-    .map((r) => ({ slug: r.slug, count: r.messages.length, kind: r.kind }));
+    .map((r) => ({ slug: r.slug, count: r.messages.filter((m) => m.kind !== 'system').length, kind: r.kind }));
 }
 
 // ---------------------------------------------------------------------------
@@ -574,6 +599,11 @@ function ensureSession(req, reply, room, { touch = true, bodyToken = '' } = {}) 
       modExpiresAt: null,
       muted: false,
       lastSeen: now(),
+      lastActiveAt: null,
+      joinedAt: null,
+      visible: null,
+      hasActivitySignal: false,
+      reportedState: null,
       leftAt: null,
       tokens: RATE_BURST,
       lastRefill: now(),
@@ -588,6 +618,57 @@ function ensureSession(req, reply, room, { touch = true, bodyToken = '' } = {}) 
   }
   if (minted) reply.header('set-cookie', cookieHeader(room, token));
   return { session, token, minted };
+}
+
+// Client-reported interaction/visibility, piggybacked on normal requests.
+// The client can never set its own state: the server only records timestamps
+// (throttled) and derives joined/active/idle/away/left from them.
+function applyActivitySignal(session, source) {
+  if (!session || !source || typeof source !== 'object') return;
+  const vis = source.vis;
+  if (vis === '1' || vis === 'true' || vis === true) {
+    session.visible = true;
+    session.hasActivitySignal = true;
+  } else if (vis === '0' || vis === 'false' || vis === false) {
+    session.visible = false;
+    session.hasActivitySignal = true;
+  }
+  const act = source.act;
+  if (act === '1' || act === 'true' || act === true) {
+    session.hasActivitySignal = true;
+    const t = now();
+    if (session.lastActiveAt == null || t - session.lastActiveAt >= ACTIVITY_THROTTLE_MS) {
+      session.lastActiveAt = t;
+    }
+  }
+}
+
+// System lines ("<nick> joined" / "<nick> left"): server-generated, plain
+// text only (just the nickname), monotonic ids like real messages, same 24h
+// TTL, rate-limited to one notice per person per NOTICE_MIN_MS.
+function emitSystemNotice(room, type, handle) {
+  if (!handle) return;
+  const key = String(handle).toLowerCase();
+  const t = now();
+  if (t - (room.noticeTimes.get(key) || 0) < NOTICE_MIN_MS) return;
+  room.noticeTimes.set(key, t);
+  room.seq += 1;
+  const msg = {
+    id: room.seq,
+    cid: null,
+    handle,
+    color: 0,
+    kind: 'system',
+    text: `${handle} ${type === 'join' ? 'joined' : 'left'}`,
+    mod: false,
+    ts: t,
+  };
+  room.messages.push(msg);
+  room.lastActivity = t;
+  if (room.messages.length > MAX_MESSAGES_PER_ROOM) {
+    room.messages.splice(0, room.messages.length - MAX_MESSAGES_PER_ROOM);
+  }
+  bumpState(room);
 }
 
 function sessionColor(session, wantColor) {
@@ -605,29 +686,41 @@ function assignHandle(room, session, requested, wantColor) {
     return { status: 'resumed', handle: session.handle };
   }
 
+  let status;
   if (room.kind === 'lobby') {
     if (requested) {
-      if (isReservedHandle(requested)) return { status: 'reserved', handle: lobbyRandomNick(room) };
-      if (!NICK_RE.test(requested)) return { status: 'invalid', handle: lobbyRandomNick(room) };
-      if (room.handles.has(requested) || room.posters.has(requested)) {
-        return { status: 'taken', handle: lobbyRandomNick(room) };
+      if (isReservedHandle(requested)) {
+        status = 'reserved';
+      } else if (!NICK_RE.test(requested)) {
+        status = 'invalid';
+      } else if (room.handles.has(requested) || room.posters.has(requested)) {
+        status = 'taken';
+      } else {
+        status = 'ok';
+        session.handle = requested;
       }
-      session.handle = requested;
-      room.handles.add(requested);
-      return { status: 'ok', handle: requested };
+      if (!session.handle) session.handle = lobbyRandomNick(room);
+    } else {
+      status = 'random';
+      session.handle = lobbyRandomNick(room);
     }
-    session.handle = lobbyRandomNick(room);
-    room.handles.add(session.handle);
-    return { status: 'random', handle: session.handle };
-  }
-
-  if (HANDLE_RE.test(requested) && !isReservedHandle(requested) && !room.handles.has(requested)) {
+  } else if (
+    HANDLE_RE.test(requested) &&
+    !isReservedHandle(requested) &&
+    !room.handles.has(requested)
+  ) {
+    status = 'ok';
     session.handle = requested;
   } else {
+    status = 'random';
     session.handle = uniqueHandle(room.handles);
   }
+
   room.handles.add(session.handle);
-  return { status: 'ok', handle: session.handle };
+  if (session.joinedAt == null) session.joinedAt = now();
+  if (session.lastActiveAt == null) session.lastActiveAt = session.joinedAt;
+  emitSystemNotice(room, 'join', session.handle);
+  return { status, handle: session.handle };
 }
 
 // --- room state notifications ----------------------------------------------
@@ -654,7 +747,7 @@ function publicMessage(m) {
     ts: m.ts,
   };
   if (m.kind === 'enc') return { ...base, iv: m.iv, ct: m.ct };
-  if (m.kind === 'plain') return { ...base, text: m.text };
+  if (m.kind === 'plain' || m.kind === 'system') return { ...base, text: m.text };
   return base; // removed tombstone
 }
 
@@ -852,6 +945,13 @@ app.get('/r/:slug/poll', async (req, reply) => {
           : '';
     assignHandle(room, session, requested, req.query?.c);
   }
+  const beforeSignalState = sessionPresenceState(session);
+  applyActivitySignal(session, req.query);
+  if (sessionPresenceState(session) !== beforeSignalState) {
+    // e.g. tab hidden -> away: wake every held poll with the new state now.
+    session.reportedState = sessionPresenceState(session);
+    bumpState(room);
+  }
   const since = req.query?.since ?? '';
   const version = req.query?.v ?? '';
 
@@ -984,6 +1084,7 @@ async function handleSend(req, reply) {
     }
   }
 
+  applyActivitySignal(session, req.body);
   if (session.muted) return reply.code(403).send({ ok: false, error: 'muted' });
   if (room.locked && !effectiveMod(session)) {
     return reply.code(403).send({ ok: false, error: 'room locked' });
@@ -1032,6 +1133,10 @@ async function handleSend(req, reply) {
     mod: isMod === true,
     ts: now(),
   };
+  session.lastActiveAt = now();
+  if (/application\/json/.test(String(req.headers['content-type'] || ''))) {
+    session.hasActivitySignal = true;
+  }
   room.messages.push(message);
   room.lastActivity = message.ts;
   if (cid) room.byCid.set(cid, message.id);
@@ -1096,6 +1201,7 @@ app.post('/r/:slug/nick', async (req, reply) => {
     session.handle = next;
     room.handles.add(next);
   }
+  session.lastActiveAt = now();
   bumpState(room);
   return reply.send({ ok: true, handle: session.handle, color: session.color });
 });
@@ -1421,20 +1527,36 @@ setInterval(() => {
     if (room.messages.length && room.messages[0].ts < cutoff) {
       room.messages = room.messages.filter((m) => m.ts >= cutoff);
     }
-    // Sessions silent past the gone threshold are removed; banned tokens are
-    // kept in bannedSids regardless.
+    // Sessions: delete the gone (leave grace expired, or silent past GONE_MS)
+    // with a single rate-limited "left" notice; detect state transitions
+    // (joined -> active -> idle -> away) and wake pollers within a cycle.
     let presenceChanged = false;
-    for (const [sid, session] of room.sessions) {
+    for (const [sid, session] of [...room.sessions]) {
       const leaveExpired = session.leftAt != null && t - session.leftAt >= LEAVE_GRACE_MS;
-      if (leaveExpired || presenceState(session.lastSeen, t) === 'gone') {
+      const silentGone = session.leftAt == null && presenceState(session.lastSeen, t) === 'gone';
+      if (leaveExpired || silentGone) {
+        const handle = session.handle;
         room.sessions.delete(sid);
-        room.handles.delete(session.handle);
+        room.handles.delete(handle);
+        presenceChanged = true;
+        if (handle) emitSystemNotice(room, 'leave', handle);
+        continue;
+      }
+      const state = sessionPresenceState(session, t);
+      if (session.reportedState == null) {
+        session.reportedState = state;
+      } else if (state !== session.reportedState) {
+        session.reportedState = state;
         presenceChanged = true;
       }
     }
-    const postersBefore = room.posters.size;
-    presentMembers(room); // prunes gone posters
-    if (room.posters.size !== postersBefore) presenceChanged = true;
+    for (const [handle, poster] of [...room.posters]) {
+      if (posterPresenceState(poster, t) === 'gone') {
+        room.posters.delete(handle);
+        presenceChanged = true;
+        emitSystemNotice(room, 'leave', handle);
+      }
+    }
     // Expired moderator grants lose the badge on the next expiry sweep.
     let modChanged = false;
     for (const [sid, expires] of modGrants) {

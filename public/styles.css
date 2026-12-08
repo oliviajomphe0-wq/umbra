@@ -906,12 +906,31 @@ code,
   color: var(--text);
 }
 
-.member-chip.is-idle,
-.member-chip.is-away {
-  opacity: 0.55;
+.member-chip.is-idle {
+  opacity: 0.78;
 }
 
-.away-tag {
+.member-chip.is-away {
+  opacity: 0.5;
+}
+
+.msg.is-system {
+  display: block;
+  padding: 3px 10px;
+  margin: 1px -10px;
+}
+
+.sys-line {
+  margin: 0;
+  text-align: center;
+  font-family: var(--mono);
+  font-size: 10px;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+
+.away-tag,
+.state-tag {
   display: inline-block;
   padding: 0 5px;
   border: 1px solid #2a2a38;
@@ -921,6 +940,12 @@ code,
   font-weight: 500;
   letter-spacing: 0.08em;
   line-height: 1.6;
+  white-space: nowrap;
+}
+
+.state-tag.is-new-tag {
+  border-color: rgba(167, 139, 250, 0.5);
+  color: var(--accent);
 }
 
 .members-legend {

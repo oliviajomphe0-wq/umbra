@@ -159,11 +159,16 @@ live in `~/.umbra/tor/` on the phone. Wipe everything by deleting the `umbra` fo
 - **Identity** — no accounts. A random session token (HttpOnly `SameSite=Strict` cookie scoped
   to the room path, `sessionStorage` sid as fallback) owns your nickname, color, moderator
   state, mute and ban. Nothing is tied to a connection, so dropped requests change nothing.
-- **Presence** — last-seen timestamps, refreshed by any poll or send: **active** (< 60 s),
-  **away** (< 10 min, shown dimmed with an “away” label), then **gone** (removed after
-  10 min; all thresholds env-configurable). The header shows “N here” (active only) plus
-  “+M away” when anyone is away. Leaving the page sends a beacon (`POST /r/<slug>/leave`)
-  that hides the session immediately, with a 20 s resume grace.
+- **Presence** — five states derived server-side from timestamps only: **just joined**
+  (first 30 s, “new” tag), **active** (interacted in the last 2 min, tab visible),
+  **idle** (polling but quiet for 2+ min, slightly dimmed), **away** (tab hidden or not
+  polling for 60 s+, dimmed more) and **left** (beacon leave on pagehide, or 10 min of
+  silence — removed from the list). Header counts joined+active+idle as “N here” plus
+  “+M away”. The client reports interaction (throttled to one flag per 15 s) and tab
+  visibility piggybacked on its polls; it can never set its own state. All thresholds are
+  env-configurable (`UMBRA_JOINED_MS`, `UMBRA_ACTIVE_MS`, `UMBRA_AWAY_MS`, `UMBRA_GONE_MS`,
+  `UMBRA_LEAVE_GRACE_MS`). Join/leave appear as small system lines, rate-limited to one
+  per person per 30 s, never announced for a quick reconnect inside the grace period.
 - **Transport** — plain HTTP long-polling (`GET /r/<slug>/poll` holds up to 25 s and returns
   the moment something changes). No WebSocket is used or required, so it behaves like a
   stateless HTTP chat over Tor.
@@ -286,7 +291,7 @@ never in a URL.
 | Rate limiting | Token bucket per session: 3 msg/s sustained, burst 6; max 2,000 chars per message; sends are idempotent per client id |
 | Capacity limits | 500 messages per room, 200 rooms (further creation gets 503), rooms idle >24h evicted, 60 new rooms per minute, long-poll waiters capped |
 | Moderation without accounts | Instance password login: `POST /mod/login` verifies a scrypt hash file (`UMBRA_MOD_PASSWORD_FILE`, default `~/.umbra/mod-password-hash`) with `timingSafeEqual`, a constant ~1 s delay on every attempt, and a global 5-fails/10-min lockout with exponential backoff (1 min → 1 h). Success flags the session token for 12 h (all rooms); Leave mod, expiry, restart, or a password change revoke it. The server stamps the MODERATOR badge itself; client-supplied roles are ignored and `moderator` is a reserved handle |
-| Presence without connections | Last-seen per session token: active < 60 s, away < 10 min (dimmed + text label), gone after 10 min (`UMBRA_ACTIVE_MS` / `UMBRA_GONE_MS`). Header counts active as “N here” plus “+M away”. Explicit `sendBeacon` leave on pagehide/hidden (20 s resume grace, `UMBRA_LEAVE_GRACE_MS`) so the counter drops when people actually leave |
+| Presence without connections | Five timestamp-derived states per session token: joined < 30 s, active = interacted < 2 min + visible, idle = polling but quiet 2 min+, away = hidden or no poll for 60 s+, gone after 10 min. Header: “N here” (joined+active+idle) plus “+M away”. Explicit `sendBeacon` leave on pagehide (20 s resume grace) so the counter drops when people actually leave; quick resumes announce nothing |
 | Stateless transport | HTTP long-polling only (`UMBRA_POLL_MS`, 25 s hold): a dropped or failed request changes nothing; clients retry with jittered backoff; message ids are monotonic per room so nothing is lost or duplicated |
 
 ---
@@ -542,6 +547,14 @@ knowing which is which matters more than the marketing version.
   prevent a determined attacker from exhausting sessions, rooms, or bandwidth, or from
   simply knocking the host offline. Long-polling trades a persistent socket for many held
   HTTP requests; the waiter caps bound that, but each held poll still occupies a connection.
+- **Activity signals are visible to everyone.** To show active/idle/away accurately, the
+  client reports (a) that you interacted — typing, tapping, scrolling, sending — throttled
+  to one flag per 15 seconds, piggybacked on your normal polls, and (b) whether your tab is
+  visible. The server derives your state from those timestamps, and other users see the
+  resulting joined/active/idle/away labels and join/leave lines. So the room can tell when
+  you start and stop interacting, and roughly when you hide the tab — though never *what*
+  you type (private-room content stays ciphertext). If that bothers you, the no-JS page
+  reports nothing beyond page loads and posts.
 - **Polling metadata.** Long-poll request timing reveals activity to the service operator
   (and to anyone who can observe the connection): a request returning early means something
   happened in the room. This is the same class of leak as any relay, but HTTP polling makes

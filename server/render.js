@@ -31,11 +31,25 @@ export function modBadgeHtml() {
 
 function memberChipHtml(member) {
   const badge = member.mod ? ` ${modBadgeHtml()}` : '';
-  const away = member.state === 'away';
-  const awayTag = away ? ' <span class="away-tag" title="away \u2014 seen in the last 10 minutes, not active now">away</span>' : '';
-  const cls = `member-chip${member.mod ? ' is-mod' : ''}${away ? ' is-away' : ''}`;
-  const title = away ? ' title="away \u2014 seen in the last 10 minutes, not active now"' : '';
-  return `<span class="${cls}"${title}><span class="avatar dot-${Number(member.color) || 0}" aria-hidden="true"></span><span class="member-handle">${esc(member.handle)}</span>${awayTag}${badge}</span>`;
+  const st = member.state;
+  const tag =
+    st === 'joined'
+      ? ' <span class="state-tag is-new-tag" title="just joined">new</span>'
+      : st === 'idle'
+        ? ' <span class="state-tag" title="here but quiet \u2014 no interaction for 2+ minutes">idle</span>'
+        : st === 'away'
+          ? ' <span class="state-tag away-tag" title="away \u2014 tab hidden or quiet for a minute or more">away</span>'
+          : '';
+  const cls = `member-chip${member.mod ? ' is-mod' : ''}${st === 'away' ? ' is-away' : ''}${st === 'idle' ? ' is-idle' : ''}${st === 'joined' ? ' is-joined' : ''}`;
+  const title =
+    st === 'away'
+      ? ' title="away \u2014 tab hidden or quiet for a minute or more"'
+      : st === 'idle'
+        ? ' title="idle \u2014 here but no interaction for 2+ minutes"'
+        : st === 'joined'
+          ? ' title="just joined"'
+          : '';
+  return `<span class="${cls}"${title}><span class="avatar dot-${Number(member.color) || 0}" aria-hidden="true"></span><span class="member-handle">${esc(member.handle)}</span>${tag}${badge}</span>`;
 }
 
 // Critical CSS lives in <head> before the stylesheet: the page must never
@@ -205,6 +219,9 @@ export function landingPage({ onion, rooms }) {
 }
 
 function messageHtml(m, isLobby = false) {
+  if (m.kind === 'system') {
+    return `<article class="msg is-system" data-id="${esc(m.id)}"><p class="sys-line">${esc(m.text)}</p></article>`;
+  }
   if (m.kind === 'removed') {
     return `<article class="msg is-removed" data-id="${esc(m.id)}">
   <span class="avatar dot-${Number(m.color) || 0}" aria-hidden="true"></span>
@@ -306,7 +323,7 @@ export function roomPage({ onion, rooms, room, handle, color, present, away = 0,
   <div class="members" id="members-bar">
     <span class="members-label">Present</span>
     <span class="members-list" id="members">${membersHtml}</span>
-    <span class="members-legend" title="Bright names are active now. Dimmed names tagged \u2018away\u2019 were seen within the last 10 minutes.">bright = active \u00b7 dimmed = away</span>
+    <span class="members-legend" title="new = just joined. Bright = active (interacted in the last 2 minutes). Slightly dimmed = idle (here, but quiet). More dimmed = away (tab hidden or quiet for a minute+).">new \u00b7 bright = active \u00b7 dimmed = idle/away</span>
   </div>
 
   ${isLobby ? `<div class="nick-gate" id="nick-gate" hidden>
