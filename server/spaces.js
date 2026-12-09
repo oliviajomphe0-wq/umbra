@@ -32,4 +32,13 @@ export const SPACES = Object.freeze([
     status: 'live',
     order: 30,
   }),
+  Object.freeze({
+    id: 'guide',
+    title: 'Guide',
+    description:
+      'Plain-language notes on Tor, onion services, and using Umbra safely. No JavaScript, no cookies, no external requests.',
+    href: '/guide',
+    status: 'live',
+    order: 40,
+  }),
 ]);

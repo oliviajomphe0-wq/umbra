@@ -8,6 +8,7 @@ RUN npm ci --omit=dev && npm cache clean --force
 
 COPY server ./server
 COPY public ./public
+COPY content ./content
 
 USER node
 # 3000 = Tor-forwarded app port. 3001 = loopback-only health port (not

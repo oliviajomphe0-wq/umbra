@@ -198,6 +198,39 @@ and Dead drop cards are rendered; there are no placeholder cards.
 Fonts are self-hosted Latin subsets (Inter and JetBrains Mono under `public/fonts/`) — the
 landing page makes zero external requests and needs no JavaScript at all.
 
+### Guide
+
+The **Guide** card on the landing page opens `/guide`, a set of short articles rendered
+server-side from Markdown files in `content/guide/` (one file per article). Guide pages
+need no JavaScript, set no cookie, create no session or presence, and make no external
+requests. References in an article's References section are real links, each marked
+"external": they only load when a reader deliberately clicks one (opening one leaves
+Umbra and may contact the clearnet), while external URLs mentioned inside article text
+stay plain text. Each
+article shows its type (`established guidance` or `practical suggestion`), its
+last-reviewed date in the front matter, and a `needs review` badge when `status: needs
+review`. Spotted something outdated or incorrect? Tell us in the lobby — there is no
+report form.
+
+Each article's front matter carries `title`, `summary`, `section`, `type`,
+`last_reviewed`, `status`, `order` (ordering within its section, e.g. for
+previous/next links) and `sources` (official Tor Project URLs only). Sections A–F are
+fixed in `GUIDE_SECTIONS` in `server/guide.js`; editing an article is a file edit plus a
+restart — never a code change. The slug `search` is reserved. Validate content any time
+with:
+
+```bash
+npm run check-guide   # prints file, field and reason; exits non-zero on any problem
+```
+
+If content is broken at startup the app still boots normally: `/guide` shows a generic
+"temporarily unavailable" page to visitors, while the detailed file/field/reason is
+kept in the server log (and shown only on the admin reload result page).
+An admin (and only an admin) can fix the file and POST `/guide/reload` — the reload
+form appears on the guide index for admin sessions — to re-read and revalidate the
+content without a restart. A failed reload keeps the previous content live and reports
+the problem.
+
 ### Dead drop (one-read notes)
 
 `/drop` leaves a note that can be read **exactly once**. The browser generates a 256-bit key,
@@ -363,6 +396,10 @@ never in a URL.
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `GET` | `/` | landing page (front door; no cookie/session created) |
+| `GET` | `/guide` | guide index (server-rendered Markdown articles; 503 "temporarily unavailable" if content is invalid) |
+| `GET` | `/guide/search?q=` | guide search over titles and summaries (server-side, no JS) |
+| `GET` | `/guide/:slug` | one guide article (references marked external, loaded only on deliberate click; no cookie/session created) |
+| `POST` | `/guide/reload` | admin-only guide content reload (revalidates `content/guide/`; a failed reload keeps the old content live) |
 | `GET` | `/welcome` | redirect to `/` (legacy) |
 | `GET` | `/r/:slug` | room page (JS client; server-rendered no-JS fallback) |
 | `GET` | `/r/:slug/poll` | **long-poll** transport: `since=<message id>&v=<state version>&sid=<session>`; holds up to 25 s, returns on change |

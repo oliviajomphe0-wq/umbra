@@ -2508,3 +2508,281 @@ body.sidebar-open .menu-btn span:last-child {
     scroll-behavior: auto !important;
   }
 }
+
+/* ---------------------------------------------------------------------------
+   Guide (server-rendered, no JavaScript). Mobile-first; reuses the tokens
+   above. Long references and headings must wrap at 360px.
+   --------------------------------------------------------------------------- */
+.guide-main {
+  max-width: 46rem;
+  margin: 0 auto;
+  padding: 24px 20px 56px;
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.guide-title {
+  font-size: clamp(1.6rem, 6vw, 2.4rem);
+  line-height: 1.15;
+  margin: 4px 0 12px;
+  overflow-wrap: break-word;
+}
+
+.guide-lede {
+  color: var(--secondary);
+  font-size: 1.05rem;
+  line-height: 1.55;
+  margin: 0 0 16px;
+}
+
+.guide-back {
+  margin: 0 0 8px;
+  font-size: 0.92rem;
+}
+
+.guide-search {
+  margin: 20px 0 28px;
+}
+
+.guide-search-label {
+  display: block;
+  color: var(--muted);
+  font-size: 0.85rem;
+  margin-bottom: 8px;
+}
+
+.guide-search-row {
+  display: flex;
+  gap: 8px;
+  align-items: stretch;
+}
+
+.guide-search-row .input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.guide-section {
+  margin-top: 32px;
+}
+
+.guide-section > h2 {
+  font-size: 1.25rem;
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 8px;
+  overflow-wrap: break-word;
+}
+
+.guide-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 16px;
+  margin: 12px 0;
+}
+
+.guide-card h3 {
+  margin: 0 0 8px;
+  font-size: 1.08rem;
+  overflow-wrap: break-word;
+}
+
+.guide-card p {
+  margin: 0 0 10px;
+  color: var(--secondary);
+  line-height: 1.5;
+}
+
+.guide-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  margin: 0 0 14px;
+  font-size: 0.8rem;
+}
+
+.guide-chip {
+  display: inline-block;
+  padding: 2px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border-bright);
+  color: var(--secondary);
+  letter-spacing: 0.02em;
+}
+
+.guide-chip.is-established {
+  border-color: var(--live);
+  color: var(--live);
+}
+
+.guide-chip.is-practical {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.guide-chip.is-review {
+  border-color: var(--muted);
+  color: var(--text);
+  background: var(--accent-soft);
+}
+
+.guide-reviewed {
+  color: var(--muted);
+}
+
+.guide-toc {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 12px 16px;
+  margin: 18px 0 24px;
+}
+
+.guide-toc-title {
+  margin: 0 0 8px;
+  color: var(--muted);
+  font-size: 0.8rem;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+}
+
+.guide-toc ol {
+  margin: 0;
+  padding-left: 20px;
+  line-height: 1.7;
+}
+
+.guide-prose {
+  line-height: 1.65;
+  color: var(--text);
+  overflow-wrap: break-word;
+}
+
+.guide-prose h2 {
+  font-size: 1.3rem;
+  margin: 28px 0 10px;
+}
+
+.guide-prose h3 {
+  font-size: 1.08rem;
+  margin: 22px 0 8px;
+}
+
+.guide-prose p {
+  margin: 0 0 14px;
+}
+
+.guide-prose ul,
+.guide-prose ol {
+  margin: 0 0 14px;
+  padding-left: 22px;
+}
+
+.guide-prose li {
+  margin-bottom: 6px;
+}
+
+.guide-prose code {
+  font-family: var(--mono);
+  font-size: 0.88em;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 1px 5px;
+  overflow-wrap: anywhere;
+}
+
+.guide-prose pre {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 12px;
+  overflow-x: auto;
+}
+
+.guide-prose blockquote {
+  border-left: 3px solid var(--accent);
+  margin: 0 0 14px;
+  padding-left: 14px;
+  color: var(--secondary);
+}
+
+.guide-ext {
+  overflow-wrap: anywhere;
+}
+
+.guide-refs {
+  margin-top: 32px;
+  border-top: 1px solid var(--border);
+  padding-top: 16px;
+}
+
+.guide-refs-note {
+  color: var(--muted);
+  font-size: 0.9rem;
+  line-height: 1.5;
+}
+
+.guide-refs ol {
+  padding-left: 22px;
+  line-height: 1.9;
+}
+
+.guide-ref {
+  font-family: var(--mono);
+  font-size: 0.82rem;
+  overflow-wrap: anywhere;
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.guide-ext-tag {
+  display: inline-block;
+  font-size: 0.68rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+  border: 1px solid var(--border-bright);
+  border-radius: 999px;
+  padding: 1px 8px;
+  margin-right: 6px;
+  vertical-align: 2px;
+  white-space: nowrap;
+}
+
+.guide-report {
+  margin-top: 28px;
+  color: var(--muted);
+  font-size: 0.92rem;
+  line-height: 1.5;
+}
+
+.guide-pager {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-top: 24px;
+  border-top: 1px solid var(--border);
+  padding-top: 16px;
+}
+
+.guide-pager-link {
+  overflow-wrap: break-word;
+  max-width: 100%;
+}
+
+.guide-error {
+  background: var(--surface);
+  border: 1px solid var(--border-bright);
+  border-radius: var(--radius);
+  padding: 14px 16px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.guide-reload {
+  margin: 24px 0;
+}

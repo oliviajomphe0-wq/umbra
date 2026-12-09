@@ -1,0 +1,22 @@
+name: Verify Guide Docker (temporary)
+
+on:
+  push:
+    branches:
+      - verify/guide-docker-phase1
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Docker image
+        run: docker build -t umbra-guide-check .
+      - name: Verify Guide content is in the image
+        run: |
+          docker run --rm --entrypoint ls umbra-guide-check -l content/guide
+          docker run --rm --entrypoint sh umbra-guide-check -c "test -f content/guide/what-tor-and-onion-services-are.md && test -f content/guide/why-random-onion-links-shouldnt-be-trusted.md && echo 'Both Guide articles present in image'"

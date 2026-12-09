@@ -834,3 +834,129 @@ export function errorPage({ onion, rooms, status, message = '' }) {
     bodyClass: 'page-landing',
   });
 }
+
+// ---------------------------------------------------------------------------
+// Guide pages. Server-rendered only: no JavaScript is loaded (bare layout),
+// no session or presence is created by visiting them.
+// ---------------------------------------------------------------------------
+
+function guideMetaHtml(article) {
+  const typeLabel =
+    article.type === 'established guidance' ? 'Established guidance' : 'Practical suggestion';
+  const typeClass = article.type === 'established guidance' ? 'is-established' : 'is-practical';
+  const reviewBadge =
+    article.status === 'needs review'
+      ? '<span class="guide-chip is-review">Needs review</span>'
+      : '';
+  return `<p class="guide-meta"><span class="guide-chip ${typeClass}">${typeLabel}</span> ${reviewBadge}<span class="guide-reviewed">Last reviewed <time datetime="${esc(article.lastReviewed)}">${esc(article.lastReviewed)}</time></span></p>`;
+}
+
+function guideReloadFormHtml() {
+  return `<form class="guide-reload" method="post" action="/guide/reload"><button class="btn btn-ghost btn-sm" type="submit">Reload guide content</button></form>`;
+}
+
+export function guideSimplePage({ onion, title, body }) {
+  return layout({
+    title: `${title} \u00b7 umbra`,
+    onion,
+    rooms: [],
+    body: `<div class="front">${dropHeader()}<main class="site-main guide-main">${body}</main>${dropFooter()}</div>`,
+    bodyClass: 'page-front',
+    bare: true,
+  });
+}
+
+export function guideUnavailablePage({ onion, isAdmin = false }) {
+  // Deliberately generic for visitors: detailed file/field/reason
+  // diagnostics stay in the server log (and on the admin-only reload
+  // result page), never on this public page.
+  const body = `<p class="eyebrow"><span class="eyebrow-dot"></span>Guide</p>
+    <h1 class="guide-title">Temporarily unavailable</h1>
+    <p class="guide-lede">The guide is unavailable right now. Please try again later &mdash; the rest of Umbra is unaffected.</p>
+    ${isAdmin ? guideReloadFormHtml() : ''}
+    <p><a href="/">Back to the front door</a></p>`;
+  return guideSimplePage({ onion, title: 'Guide unavailable', body });
+}
+
+function guideArticleCardHtml(article) {
+  return `<article class="guide-card">
+    <h3><a href="/guide/${esc(article.slug)}">${esc(article.title)}</a></h3>
+    <p>${esc(article.summary)}</p>
+    ${guideMetaHtml(article)}
+  </article>`;
+}
+
+export function guideIndexPage({ onion, guide, isAdmin = false }) {
+  const sections = guide.sections
+    .map(
+      (section) => `<section class="guide-section" aria-labelledby="guide-section-${esc(section.name)}">
+    <h2 id="guide-section-${esc(section.name)}">${esc(section.name)}</h2>
+    ${section.articles.map(guideArticleCardHtml).join('\n')}
+  </section>`,
+    )
+    .join('\n');
+  const body = `<p class="eyebrow"><span class="eyebrow-dot"></span>Guide</p>
+    <h1 class="guide-title">Guide</h1>
+    <p class="guide-lede">Notes on Tor, onion services, and using Umbra safely. Plain text, no JavaScript, no cookies.</p>
+    <form class="guide-search" method="get" action="/guide/search" role="search">
+      <label class="guide-search-label" for="guide-q">Search titles and summaries</label>
+      <span class="guide-search-row"><input class="input" id="guide-q" name="q" type="search" value="" autocomplete="off"><button class="btn btn-ghost btn-sm" type="submit">Search</button></span>
+    </form>
+    ${sections}
+    ${isAdmin ? guideReloadFormHtml() : ''}`;
+  return guideSimplePage({ onion, title: 'Guide', body });
+}
+
+export function guideSearchPage({ onion, query = '', results = [] }) {
+  const q = String(query || '').trim();
+  let outcome;
+  if (!q) {
+    outcome = '<p>Enter a word or two above to search article titles and summaries.</p>';
+  } else if (results.length === 0) {
+    outcome = `<p>No articles match \u201c${esc(q)}\u201d. Try fewer or different words.</p>`;
+  } else {
+    outcome = `<p>${results.length} ${results.length === 1 ? 'match' : 'matches'} for \u201c${esc(q)}\u201d:</p>` +
+      results.map(guideArticleCardHtml).join('\n');
+  }
+  const body = `<p class="eyebrow"><span class="eyebrow-dot"></span>Guide</p>
+    <h1 class="guide-title">Search</h1>
+    <form class="guide-search" method="get" action="/guide/search" role="search">
+      <label class="guide-search-label" for="guide-q">Search titles and summaries</label>
+      <span class="guide-search-row"><input class="input" id="guide-q" name="q" type="search" value="${esc(q)}" autocomplete="off"><button class="btn btn-ghost btn-sm" type="submit">Search</button></span>
+    </form>
+    ${outcome}
+    <p><a href="/guide">&larr; Guide index</a></p>`;
+  return guideSimplePage({ onion, title: 'Search the guide', body });
+}
+
+export function guideArticlePage({ onion, article, html, toc = [], prev = null, next = null }) {
+  const tocHtml = toc.length
+    ? `<nav class="guide-toc" aria-label="On this page"><p class="guide-toc-title">On this page</p><ol>${toc
+        .map((h) => `<li><a href="#${esc(h.id)}">${esc(h.text)}</a></li>`)
+        .join('')}</ol></nav>`
+    : '';
+  const refs = article.sources.length
+    ? `<section class="guide-refs" aria-labelledby="guide-refs-title">
+    <h2 id="guide-refs-title">References</h2>
+    <p class="guide-refs-note">Official Tor Project sources. Each link is marked <strong>external</strong>: opening one leaves Umbra and may contact the clearnet. Nothing loads automatically &mdash; a reference is only followed when you deliberately click it.</p>
+    <ol>${article.sources.map((url) => `<li><span class="guide-ext-tag">external</span> <a class="guide-ref" href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(url)}</a></li>`).join('')}</ol>
+  </section>`
+    : '';
+  const pager =
+    prev || next
+      ? `<nav class="guide-pager" aria-label="More in this section">
+    ${prev ? `<a class="guide-pager-link" href="/guide/${esc(prev.slug)}">&larr; ${esc(prev.title)}</a>` : '<span class="guide-pager-link is-empty" aria-hidden="true"></span>'}
+    ${next ? `<a class="guide-pager-link" href="/guide/${esc(next.slug)}">${esc(next.title)} &rarr;</a>` : '<span class="guide-pager-link is-empty" aria-hidden="true"></span>'}
+  </nav>`
+      : '';
+  const body = `<p class="guide-back"><a href="/guide">&larr; Guide index</a></p>
+    <h1 class="guide-title">${esc(article.title)}</h1>
+    <p class="guide-lede">${esc(article.summary)}</p>
+    ${guideMetaHtml(article)}
+    ${tocHtml}
+    <div class="guide-prose">${html}</div>
+    ${refs}
+    <p class="guide-report">Spotted something outdated or incorrect here? Tell us in <a href="/r/lobby">the lobby</a> &mdash; there is no form and nothing is recorded against your name.</p>
+    ${pager}`;
+  return guideSimplePage({ onion, title: article.title, body });
+}

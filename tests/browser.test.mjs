@@ -558,8 +558,8 @@ test('landing page at 360px: no-JS, no overflow, no session, CTAs work', { skip:
     assert.ok(layout.headerEnterHeight >= 44, 'header Enter lobby is a 44px target');
     assert.ok(layout.heroEnterHeight >= 44, 'hero Enter the lobby is a 44px target');
     assert.ok(layout.createHeight >= 44, 'Create private room is a 44px target');
-    assert.equal(layout.cards, 3, 'default config renders the three live spaces');
-    assert.equal(layout.liveCards, 3);
+    assert.equal(layout.cards, 4, 'default config renders the four live spaces (incl. Guide)');
+    assert.equal(layout.liveCards, 4);
 
     // Zero cross-origin requests, no polling, and no cookies from just visiting.
     const origin = new URL(srv.base).origin;
@@ -726,6 +726,45 @@ test('dead drop create without WebCrypto fails clearly and sends nothing', { ski
     assert.equal(posts, 0, 'no plaintext fallback request was made');
     const health = await (await fetch(`http://127.0.0.1:${srv.healthPort}/health`)).json();
     assert.equal(health.drops.stored, 0);
+  } finally {
+    await browser.close();
+    await srv.stop();
+  }
+});
+
+test('guide at 360px with JavaScript disabled: no overflow, no external requests', { skip: engineSkip('chromium') }, async () => {
+  const srv = await startServer();
+  const browser = await playwright.chromium.launch();
+  try {
+    const context = await browser.newContext({
+      viewport: { width: 360, height: 640 },
+      javaScriptEnabled: false,
+    });
+    const page = await context.newPage();
+    const external = [];
+    page.on('request', (req) => {
+      const url = new URL(req.url());
+      if (url.host !== new URL(srv.base).host) external.push(req.url());
+    });
+
+    for (const path of [
+      '/guide',
+      '/guide/what-tor-and-onion-services-are',
+      '/guide/why-random-onion-links-shouldnt-be-trusted',
+      '/guide/search?q=onion',
+    ]) {
+      await page.goto(`${srv.base}${path}`, { waitUntil: 'domcontentloaded' });
+      const overflow = await page.evaluate(
+        () => document.documentElement.scrollWidth > document.documentElement.clientWidth + 1,
+      );
+      assert.equal(overflow, false, `${path} must not overflow at 360px`);
+    }
+
+    const searchText = await page.locator('body').innerText();
+    assert.match(searchText, /2 matches for/), 'server-side search ran with JS disabled and found both shipped articles';
+    assert.match(searchText, /What Tor and onion services are/);
+    assert.match(searchText, /Why random onion links/);
+    assert.deepEqual(external, [], 'guide pages make zero external requests');
   } finally {
     await browser.close();
     await srv.stop();
