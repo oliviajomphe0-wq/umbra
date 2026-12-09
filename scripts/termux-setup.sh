@@ -42,6 +42,21 @@ echo "==> Writing $TORRC ..."
 mkdir -p "$HIDDEN_DIR"
 chmod 700 "$UMBRA_HOME" "$HIDDEN_DIR"
 
+# HiddenServicePoWDefensesEnabled needs Tor >= 0.4.8. Older Tor builds abort
+# on the unknown option, so only write the line when this tor supports it.
+POW_LINE=""
+TOR_VERSION="$(tor --version 2>/dev/null | head -n 1 || true)"
+TOR_MAJOR="$(printf '%s' "$TOR_VERSION" | sed -n 's/.*Tor version \([0-9][0-9]*\)\..*/\1/p')"
+TOR_MINOR="$(printf '%s' "$TOR_VERSION" | sed -n 's/.*Tor version [0-9][0-9]*\.\([0-9][0-9]*\)\..*/\1/p')"
+TOR_PATCH="$(printf '%s' "$TOR_VERSION" | sed -n 's/.*Tor version [0-9][0-9]*\.[0-9][0-9]*\.\([0-9][0-9]*\).*/\1/p')"
+if [ "${TOR_MAJOR:-0}" -gt 0 ] \
+  || { [ "${TOR_MINOR:-0}" -gt 4 ]; } \
+  || { [ "${TOR_MINOR:-0}" -eq 4 ] && [ "${TOR_PATCH:-0}" -ge 8 ]; }; then
+  POW_LINE="HiddenServicePoWDefensesEnabled 1"
+else
+  echo "    ($TOR_VERSION: PoW defenses need Tor >= 0.4.8 — omitting that line)"
+fi
+
 cat > "$TORRC" <<EOF
 # Loopback SOCKS for tools/session-runner (per-session auth isolation).
 # Hidden service below is unaffected.
@@ -55,9 +70,18 @@ Log notice stdout
 HiddenServiceDir $HIDDEN_DIR
 HiddenServiceVersion 3
 HiddenServicePort 80 127.0.0.1:3000
-HiddenServicePoWDefensesEnabled 1
+$POW_LINE
 EOF
 chmod 600 "$TORRC"
+
+# Belt and braces: if this tor rejects the PoW option anyway, drop just that
+# line instead of leaving a torrc Tor refuses to start with.
+if ! verify_out="$(tor --verify-config -f "$TORRC" 2>&1)"; then
+  if printf '%s' "$verify_out" | grep -qi 'powdefenses'; then
+    sed -i '/HiddenServicePoWDefensesEnabled/d' "$TORRC"
+    echo "    (this Tor rejected PoW defenses; removed that line from $TORRC)"
+  fi
+fi
 
 echo
 echo "Done. Now start Umbra with:"
