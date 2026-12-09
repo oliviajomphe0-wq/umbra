@@ -198,49 +198,56 @@ cards are rendered; there are no placeholder cards.
 Fonts are self-hosted Latin subsets (Inter and JetBrains Mono under `public/fonts/`) — the
 landing page makes zero external requests and needs no JavaScript at all.
 
-### Moderation (password login, no accounts)
+### Moderation and admin (password login, no accounts)
 
-Moderation is instance-wide and password-based. There are no per-room moderator tokens and
-no accounts. The operator sets the password once — on the phone in Termux:
+There are two instance passwords and no accounts. **MOD** is the everyday moderator role;
+**ADMIN** is reserved for the instance owner and sits above it. Neither password is ever
+stored in plaintext — only scrypt hashes (per-hash salt, mode 600):
 
 ```bash
-bash scripts/set-mod-password.sh
-bash scripts/termux-start.sh   # restart Umbra (the start script points at ~/.umbra/mod-password-hash)
+bash scripts/set-mod-password.sh     # >= 12 characters -> ~/.umbra/mod-password-hash
+bash scripts/set-admin-password.sh   # >= 16 characters -> ~/.umbra/admin-password-hash
+bash scripts/termux-start.sh         # restart Umbra
 ```
 
-The script prompts silently twice, requires at least 12 characters, and writes only a scrypt
-hash (per-hash salt) with mode 600 to `~/.umbra/mod-password-hash` (override with
-`UMBRA_MOD_PASSWORD_FILE`). The plaintext is never stored, logged, or echoed. With Docker,
-generate `./mod-password-hash` on the host the same way (`UMBRA_MOD_PASSWORD_FILE=./mod-password-hash`)
-and Compose mounts it read-only. Changing the file revokes every live moderator session
-immediately; removing it disables MOD login.
+Both setters prompt silently twice and refuse a password equal to the other role's current
+password (checked without ever putting the candidate in shell history or process arguments).
+Overrides: `UMBRA_MOD_PASSWORD_FILE`, `UMBRA_ADMIN_PASSWORD_FILE`. With Docker, generate both
+hash files on the host the same way and Compose mounts them read-only. A missing file disables
+that login; changing a file revokes that role's live sessions immediately.
 
-In the composer's bottom row (between the character counter and Send) there is a ghost
-**MOD** button with a shield icon (disabled as “mod not configured” when no hash file exists;
-on the no-JS page it links to `/mod`). Tapping it opens a small password dialog. On success
-your session gets the **MODERATOR** badge, the toolbar and per-message controls, and the
-button turns into a filled **MOD ON** — tapping it leaves mod and drops the rights. Rights last 12 hours, apply in
-every room on this instance, and end on server restart; in private rooms a moderator still
-sees only ciphertext. A wrong password shows only “wrong password”.
+In the composer's bottom row there is one ghost **MOD** button (disabled as “mod not
+configured” when neither file exists; the no-JS page links to `/mod`). Tapping it opens the
+password dialog. The server checks the submitted password against **both** hashes on every
+attempt (admin first, then mod) so response time never reveals which matched — or whether an
+admin password exists — pads every attempt to a constant ~1 second, and returns only the
+resulting role (`admin` or `mod`). Failure shows only “wrong password”. The button then shows
+**MOD ON** (filled accent) for a moderator or **ADMIN ON** (filled gold) for an admin; tapping
+either leaves that role. Rights last 12 hours, apply in every room, end on restart/leave/
+password change, and a session holds exactly one role at a time. In private rooms both roles
+still see only ciphertext.
 
-The password is posted to `POST /mod/login` in the request body (never a URL or fragment) and
-verified against the scrypt hash with `crypto.timingSafeEqual`. Every attempt takes a constant
-~1 second. Five failures within 10 minutes trigger a global lockout with exponential backoff
-(1, 2, 4 … minutes, up to 1 hour) — during lockout even the right password gets only
-“too many attempts, try later”, with no hint about the password. Because every visitor looks
-like the same address over Tor, the limit is instance-wide rather than per-IP.
+Role semantics, enforced server-side (the client never decides its own role):
 
-Moderators get the toolbar with:
+- Moderators: delete, clear, lock, notice and close rooms, and kick/mute/ban plain members.
+- Admins: everything a moderator can do, plus kick, mute, ban and **remove mod** (revoke a
+  role session on demand) moderators and other admins. A moderator cannot act on a moderator
+  or an admin at all.
+- Badges are server-stamped: admins show only the gold crown **ADMIN** badge (messages keep
+  the badge they were sent with); moderators show **MODERATOR**. The names `moderator`,
+  `admin`, `administrator`, `owner`, `root`, `system` and look-alikes cannot be chosen.
 
-- delete any message by id (users see “message removed by moderator”) — works on ciphertext,
-- kick / mute / ban a member (bans are by session token, never IP),
-- lock the room, clear all messages, close the room, set a pinned notice.
+Brute force: both passwords share one global lockout — 5 failures per 10 minutes, then
+exponential backoff (1, 2, 4 … minutes, up to 1 hour) with the constant ~1 s delay. Because a
+stranger could trigger it to block the owner, someone with local shell access can reset it
+deliberately with `bash scripts/clear-lockout.sh` (it touches `~/.umbra/mod-lockout-clear`,
+which the server watches; override with `UMBRA_MOD_CLEAR_FILE`).
 
-Every action is authorized by the session's moderator flag — set only by login, never by a
-client-supplied role field — and applied to the target's session token. The handle
-`moderator` (and look-alikes) can never be chosen, so the badge cannot be faked. Clients
-learn results from their next poll. With JavaScript off, use the separate **/mod** page for
-each room: the same password form logs your session in, and the same controls are plain forms.
+Every action is authorized by the session's verified role and applied to the target's session
+token (bans are by session token, never IP). Clients learn results from their next poll. With
+JavaScript off, the **/mod** page uses the same form and shows the same role, controls and
+diagnostics (state, seconds since interaction/poll, visibility and reason — moderators and
+admins only).
 
 Reloads never create rooms and never change your identity: JS mode uses long-polling
 exclusively (the auto-refresh meta tag exists only inside `<noscript>`), and the session
@@ -309,7 +316,7 @@ never in a URL.
 | XSS | Rendered text uses `textContent` only, never `innerHTML`; server templates escape every interpolation |
 | Rate limiting | Token bucket per session: 3 msg/s sustained, burst 6; max 2,000 chars per message; sends are idempotent per client id |
 | Capacity limits | 500 messages per room, 200 rooms (further creation gets 503), rooms idle >24h evicted, 60 new rooms per minute, long-poll waiters capped |
-| Moderation without accounts | Instance password login: `POST /mod/login` verifies a scrypt hash file (`UMBRA_MOD_PASSWORD_FILE`, default `~/.umbra/mod-password-hash`) with `timingSafeEqual`, a constant ~1 s delay on every attempt, and a global 5-fails/10-min lockout with exponential backoff (1 min → 1 h). Success flags the session token for 12 h (all rooms); Leave mod, expiry, restart, or a password change revoke it. The server stamps the MODERATOR badge itself; client-supplied roles are ignored and `moderator` is a reserved handle |
+| Moderation without accounts | Two instance passwords (MOD ≥12 chars, ADMIN owner-only ≥16 chars), each a scrypt hash file (`UMBRA_MOD_PASSWORD_FILE` / `UMBRA_ADMIN_PASSWORD_FILE`). `POST /mod/login` checks both hashes on every attempt (admin first), pads to a constant ~1 s, and returns only the role. Shared global lockout: 5 fails/10 min, exponential backoff to 1 h, clearable only from a local shell (`scripts/clear-lockout.sh`). A session holds exactly one role for 12 h; Leave, expiry, restart, or changing that role's password revokes it. Admins alone may act on/revoke moderators and admins. Badges are server-stamped; `moderator`/`admin`/`owner`/`root`/`system` look-alikes are reserved handles |
 | Presence without connections | Five timestamp-derived states per session token: joined < 30 s, active = interacted < 2 min + visible, idle = polling but quiet 2 min+, away = hidden or no poll for 60 s+, gone after 10 min. Header: “N here” (joined+active+idle) plus “+M away”. Explicit `sendBeacon` leave on pagehide (20 s resume grace) so the counter drops when people actually leave; quick resumes announce nothing |
 | Stateless transport | HTTP long-polling only (`UMBRA_POLL_MS`, 25 s hold): a dropped or failed request changes nothing; clients retry with jittered backoff; message ids are monotonic per room so nothing is lost or duplicated |
 
@@ -326,7 +333,7 @@ never in a URL.
 | `POST` | `/r/:slug/send` | send a message (`{ cid, m }` JSON, or form fields for no-JS); idempotent per `cid` |
 | `POST` | `/r/:slug/nick` | change the lobby nickname of *this* session |
 | `GET` | `/mod?room=<slug>` | no-JS moderator page (password form + control forms) |
-| `POST` | `/mod/login` | password login (body only; also `/r/:slug/mod/login`); constant ~1 s delay, lockout after repeated failures |
+| `POST` | `/mod/login` | password login (body only; also `/r/:slug/mod/login`); checks admin then mod hash every attempt, constant ~1 s delay, shared lockout; returns `{ role }` |
 | `POST` | `/mod/logout` | leave mod for this session (also `/r/:slug/mod/logout`) |
 | `POST` | `/r/:slug/mod` | moderator actions (`{ action, ... }`, session-flag authorized); results arrive via poll |
 | `POST` | `/rooms` | create room from a plain form |
@@ -455,6 +462,7 @@ npm test            # integration tests over real HTTP: health isolation, TTL ex
 npm run test:backup # age backup/restore round-trip with a stubbed docker
                     # (needs: age, util-linux `script`)
 npm run test:modpass # set-mod-password.sh under a pty (silent reads, 0600 scrypt file)
+npm run test:adminpass # set-admin-password.sh + cross-password refusal + clear-lockout
 ```
 
 The integration tests spawn the real server on ephemeral ports, so they exercise the actual
@@ -534,7 +542,14 @@ knowing which is which matters more than the marketing version.
   browser profile) can act as you until it expires; there is no second factor. Clearing it
   gives you a fresh anonymous identity, which also means moderation bans are best-effort
   against anyone willing to reset their identity.
-- **The moderator password is full control.** Anyone who learns it — shoulder-surfed,
+- **The admin password is the crown jewel.** It is the only credential that can act on
+  moderators and admins, revoke sessions, and moderate every room. Use at least 16
+  characters (a long passphrase), never reuse it anywhere, and never type it in chat — the
+  login goes in the MOD dialog/`/mod` form only. If it leaks, run
+  `scripts/set-admin-password.sh` right away: setting a new admin password revokes every
+  live admin session. The mod password is nearly as sensitive (full moderation everywhere),
+  so rotate it the same way if it leaks.
+- **The moderator password is almost full control.** Anyone who learns it — shoulder-surfed,
   logged, reused from a breached site — can log in as moderator in every room: deleting
   history, locking people out, closing rooms. There is no per-person accountability to
   fall back on. Use a long, unique password (12+ characters is the enforced minimum; a

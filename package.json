@@ -11,7 +11,8 @@
     "test": "node --test tests/integration.test.mjs",
     "test:backup": "bash tests/backup-age.test.sh",
     "test:browser": "node --test tests/browser.test.mjs",
-    "test:modpass": "bash tests/mod-password-script.test.sh"
+    "test:modpass": "bash tests/mod-password-script.test.sh",
+    "test:adminpass": "bash tests/admin-password-script.test.sh"
   },
   "dependencies": {
     "@fastify/formbody": "^8.0.2",

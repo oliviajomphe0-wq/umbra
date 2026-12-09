@@ -360,6 +360,7 @@
     pollTimer: 0,
     // moderation (all server-verified; defaults are the unprivileged state)
     modConfigured: document.body.dataset.modConfigured === '1',
+    role: null,
     isMod: false,
     sid: null,
     locked: false,
@@ -491,6 +492,22 @@
     return badge;
   }
 
+  function createAdminBadge() {
+    const badge = document.createElement('span');
+    badge.className = 'badge badge-admin';
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('viewBox', '0 0 16 16');
+    svg.setAttribute('width', '12');
+    svg.setAttribute('height', '12');
+    svg.setAttribute('fill', 'currentColor');
+    svg.setAttribute('aria-hidden', 'true');
+    const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    path.setAttribute('d', 'M2 11h12l1-6-3.5 2.5L8 3 4.5 7.5 1 5z');
+    svg.appendChild(path);
+    badge.append(svg, document.createTextNode('ADMIN'));
+    return badge;
+  }
+
   function addDeleteButton(article) {
     if (!article || article.querySelector('.msg-delete')) return;
     const meta = article.querySelector('.msg-meta');
@@ -507,8 +524,13 @@
     const btn = $('mod-btn');
     if (!btn) return;
     const label = btn.querySelector('.mod-btn-label');
-    btn.classList.toggle('is-on', state.isMod === true);
-    if (state.isMod) {
+    btn.classList.toggle('is-on', state.role === 'mod');
+    btn.classList.toggle('is-admin', state.role === 'admin');
+    if (state.role === 'admin') {
+      if (label) label.textContent = 'ADMIN ON';
+      btn.setAttribute('aria-label', 'Leave moderator mode');
+      btn.disabled = false;
+    } else if (state.isMod) {
       if (label) label.textContent = 'MOD ON';
       btn.setAttribute('aria-label', 'Leave moderator mode');
       btn.disabled = false;
@@ -526,7 +548,15 @@
   function refreshModUi() {
     updateModButton();
     if (modTools) modTools.hidden = !state.isMod;
-    if (modBadgeSlot) modBadgeSlot.hidden = !state.isMod;
+    if (modBadgeSlot) {
+      modBadgeSlot.hidden = !state.isMod;
+      const wantAdmin = state.role === 'admin';
+      if (wantAdmin && !modBadgeSlot.querySelector('.badge-admin')) {
+        modBadgeSlot.replaceChildren(createAdminBadge());
+      } else if (!wantAdmin && !modBadgeSlot.querySelector('.badge-mod')) {
+        modBadgeSlot.replaceChildren(createModBadge());
+      }
+    }
     if (modLockBtn) modLockBtn.textContent = state.locked ? 'Unlock room' : 'Lock room';
     if (state.isMod && inner) {
       for (const article of inner.querySelectorAll('.msg[data-id]')) {
@@ -665,7 +695,7 @@
     // Badge reflects the server-stamped flag only — never anything the
     // sending client claimed.
     if (message.mod === true && message.kind !== 'removed') {
-      metaParts.push(createModBadge());
+      metaParts.push(message.role === 'admin' ? createAdminBadge() : createModBadge());
     }
     if (message.kind !== 'enc' && message.kind !== 'removed' && !isLobby) {
       // Mirror the server-rendered tag: plaintext is visible to the relay.
@@ -839,33 +869,50 @@
         tag.textContent = stateTagText;
         chip.append(tag);
       }
-      if (member.mod) chip.append(createModBadge());
+      if (member.role === 'admin') chip.append(createAdminBadge());
+      else if (member.mod) chip.append(createModBadge());
 
       if (state.isMod && member.handle !== state.handle) {
         const detail = state.modMembers.find((m) => m.handle === member.handle);
+        const targetRole = detail?.role || (detail?.mod || member.mod ? 'mod' : null);
         if (detail) {
           const vis = detail.visible === false ? 'hidden' : detail.visible === true ? 'visible' : 'unknown';
-          const bits = [];
+          const bits = [`role: ${detail.role || (detail.mod ? 'mod' : 'member')}`];
           if (detail.reason) bits.push(detail.reason);
           bits.push(`interaction ${detail.sinceInteractionSec ?? '?'}s ago`);
           bits.push(`poll ${detail.sincePollSec ?? '?'}s ago`);
           bits.push(`tab ${vis}`);
           chip.title = bits.join(' \u00b7 ');
         }
-        const actions = [
-          ['kick', 'kick', false],
-          ['mute', detail && detail.muted ? 'unmute' : 'mute', false],
-          ['ban', 'ban', true],
-        ];
-        for (const [action, label, danger] of actions) {
-          const button = document.createElement('button');
-          button.type = 'button';
-          button.className = danger ? 'member-action is-danger' : 'member-action';
-          button.textContent = label;
-          button.dataset.action = action;
-          if (detail && detail.sid) button.dataset.sid = detail.sid;
-          button.dataset.handle = String(member.handle || '');
-          chip.append(button);
+        // Moderators act on plain members only; admins act on anyone and may
+        // also revoke a role holder ("remove mod").
+        const canAct = state.role === 'admin' || !targetRole;
+        if (canAct) {
+          const actions = [
+            ['kick', 'kick', false],
+            ['mute', detail && detail.muted ? 'unmute' : 'mute', false],
+            ['ban', 'ban', true],
+          ];
+          for (const [action, label, danger] of actions) {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.className = danger ? 'member-action is-danger' : 'member-action';
+            button.textContent = label;
+            button.dataset.action = action;
+            if (detail && detail.sid) button.dataset.sid = detail.sid;
+            button.dataset.handle = String(member.handle || '');
+            chip.append(button);
+          }
+          if (state.role === 'admin' && targetRole) {
+            const revoke = document.createElement('button');
+            revoke.type = 'button';
+            revoke.className = 'member-action';
+            revoke.textContent = 'remove mod';
+            revoke.dataset.action = 'revoke';
+            if (detail && detail.sid) revoke.dataset.sid = detail.sid;
+            revoke.dataset.handle = String(member.handle || '');
+            chip.append(revoke);
+          }
         }
       }
 
@@ -1065,7 +1112,8 @@
     if (typeof data.modConfigured === 'boolean') state.modConfigured = data.modConfigured;
     if (data.you && typeof data.you === 'object') {
       if (data.you.handle) setHandle(data.you.handle, data.you.color);
-      state.isMod = data.you.mod === true;
+      state.role = data.you.role || (data.you.mod === true ? 'mod' : null);
+      state.isMod = state.role !== null;
       state.muted = data.you.muted === true;
       if (state.isMod && !state.nickPending) hideNickGate();
       refreshModUi();
@@ -1203,6 +1251,7 @@
     if (state.isMod) {
       const { data } = await postJson('/mod/logout', { room: slug, sid: state.sid || undefined });
       if (data && data.ok) {
+        state.role = null;
         state.isMod = false;
         refreshModUi();
       }
@@ -1235,6 +1284,7 @@
       handle: state.handle || undefined,
     });
     if (status === 200 && data && data.ok) {
+      state.role = data.role || 'mod';
       state.isMod = true;
       closeModDialog();
       refreshModUi();
@@ -1326,7 +1376,7 @@
   membersEl?.addEventListener('click', (event) => {
     const button = event.target.closest ? event.target.closest('button[data-action]') : null;
     if (!button) return;
-    const typeByAction = { kick: 'kick', ban: 'ban', mute: 'mute' };
+    const typeByAction = { kick: 'kick', ban: 'ban', mute: 'mute', revoke: 'revoke' };
     const action = typeByAction[button.dataset.action];
     if (!action) return;
     const payload = { action };

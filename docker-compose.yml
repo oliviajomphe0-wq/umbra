@@ -10,13 +10,19 @@ services:
       PORT: "3000"
       HEALTH_PORT: "3001"
       ONION_HOSTNAME_FILE: /shared/hostname
-      # Moderator password hash (scrypt). Create it on the host with
-      # UMBRA_MOD_PASSWORD_FILE=./mod-password-hash bash scripts/set-mod-password.sh
-      # first; a missing file disables MOD login.
+      # Moderator + admin password hashes (scrypt). Create them on the host:
+      #   UMBRA_MOD_PASSWORD_FILE=./mod-password-hash bash scripts/set-mod-password.sh
+      #   UMBRA_ADMIN_PASSWORD_FILE=./admin-password-hash bash scripts/set-admin-password.sh
+      # Missing files disable that login. The clear file (touched by
+      # scripts/clear-lockout.sh on the host) resets login lockouts.
       UMBRA_MOD_PASSWORD_FILE: /run/umbra/mod-password-hash
+      UMBRA_ADMIN_PASSWORD_FILE: /run/umbra/admin-password-hash
+      UMBRA_MOD_CLEAR_FILE: /run/umbra/clear/mod-lockout-clear
     volumes:
       - onion-address:/shared:ro
       - ${UMBRA_MOD_PASSWORD_HOST_FILE:-./mod-password-hash}:/run/umbra/mod-password-hash:ro
+      - ${UMBRA_ADMIN_PASSWORD_HOST_FILE:-./admin-password-hash}:/run/umbra/admin-password-hash:ro
+      - ${UMBRA_MOD_CLEAR_HOST_DIR:-./mod-clear}:/run/umbra/clear:ro
     networks:
       - umbra
     # Only reachable by tor on the internal network. No ports are published.

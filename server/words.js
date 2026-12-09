@@ -31,13 +31,30 @@ export function isValidNick(nick) {
   return typeof nick === 'string' && NICK_RE.test(nick) && !isReservedHandle(nick);
 }
 
-// "moderator" (and close look-alikes) is reserved: no user may choose it or
-// be assigned it, so the server-stamped MODERATOR badge stays meaningful.
+// "moderator", "admin", "administrator", "owner", "root" and "system" (and
+// close look-alikes) are reserved: nobody may choose or be assigned them, so
+// server-stamped MODERATOR/ADMIN badges stay meaningful. Normalization folds
+// case, spacing, common digit/symbol substitutions and homoglyphs first.
+const RESERVED_WORDS = ['moderator', 'administrator', 'admin', 'owner', 'root', 'system'];
+const CONFUSABLES = {
+  'а': 'a', 'б': 'b', 'с': 'c', 'д': 'd', 'е': 'e', 'ё': 'e', 'ғ': 'g', 'һ': 'h', 'і': 'i', 'ј': 'j',
+  'к': 'k', 'м': 'm', 'н': 'h', 'о': 'o', 'п': 'n', 'р': 'p', 'ѕ': 's', 'т': 't', 'у': 'y', 'х': 'x',
+  'α': 'a', 'β': 'b', 'ε': 'e', 'ι': 'i', 'κ': 'k', 'μ': 'u', 'ν': 'v', 'ο': 'o', 'ρ': 'p', 'τ': 't',
+  'υ': 'u', 'χ': 'x', 'ω': 'w',
+  '0': 'o', '1': 'i', '3': 'e', '4': 'a', '5': 's', '7': 't', '8': 'b', '@': 'a', '$': 's', '!': 'i', '|': 'l', '+': 't',
+};
+
 export function isReservedHandle(handle) {
   if (typeof handle !== 'string') return true;
-  const normalized = handle.toLowerCase().replace(/[^a-z0-9]/g, '');
+  const normalized = [...handle.toLowerCase()]
+    .map((ch) => CONFUSABLES[ch] ?? ch)
+    .join('')
+    .replace(/[^a-z]/g, '');
   if (!normalized) return true;
-  return normalized === 'mod' || normalized === 'mods' || normalized.includes('moderator');
+  if (normalized === 'mod' || normalized === 'mods' || normalized === 'adm' || normalized === 'sys') {
+    return true;
+  }
+  return RESERVED_WORDS.some((word) => normalized.includes(word));
 }
 
 export function uniqueHandle(taken) {

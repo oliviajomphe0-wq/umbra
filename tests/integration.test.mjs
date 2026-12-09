@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createServer as netServer, connect as netConnect } from 'node:net';
 import { readFile } from 'node:fs/promises';
 import { mkdtempSync, writeFileSync } from 'node:fs';
@@ -513,7 +513,8 @@ test('mod password login: wrong rejected, right grants everywhere, forged roles 
 
     const right = await member.loginMod(MOD_PASSWORD);
     assert.equal(right.status, 200);
-    assert.equal(right.data.mod, true);
+    assert.equal(right.data.role, 'mod');
+    assert.equal(right.data.mod, undefined, 'login returns only the role');
     assert.ok(!JSON.stringify(right.data).includes(MOD_PASSWORD));
 
     // Genuine moderator no-JS post: badged because the SESSION is moderator.
@@ -1324,6 +1325,220 @@ test('moderator diagnostics expose state, ages, visibility and reason', async ()
     assert.ok(page.html.includes('Diagnostics'));
     assert.ok(page.html.includes('tab hidden'));
     assert.ok(page.html.includes('diag-user'));
+  } finally {
+    await srv.stop();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// ADMIN role: dual-hash login, role semantics, badges, reserved names
+// ---------------------------------------------------------------------------
+test('admin vs mod passwords: equal timing, role powers, badges, reserved names', async () => {
+  const ADMIN_PASSWORD = 'owner-admin-password-123';
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'umbra-roles-'));
+  const modFile = path.join(dir, 'mod-password-hash');
+  const adminFile = path.join(dir, 'admin-password-hash');
+  writeModPasswordFile(MOD_PASSWORD, modFile);
+  writeModPasswordFile(ADMIN_PASSWORD, adminFile);
+  // No UMBRA_MOD_DELAY_MS override: the real ~1s constant delay applies.
+  const srv = await startServer({
+    UMBRA_MOD_PASSWORD_FILE: modFile,
+    UMBRA_ADMIN_PASSWORD_FILE: adminFile,
+  });
+  try {
+    const admin = httpClient(srv.base, 'lobby');
+    const mod = httpClient(srv.base, 'lobby');
+    const mod2 = httpClient(srv.base, 'lobby');
+    const user = httpClient(srv.base, 'lobby');
+    for (const c of [admin, mod, mod2, user]) await c.page('/r/lobby');
+
+    // Timing: wrong / admin-match / mod-match all take ~the same ~1s.
+    const timed = async (client, password) => {
+      const t0 = Date.now();
+      const res = await client.loginMod(password);
+      return { res, ms: Date.now() - t0 };
+    };
+    const wrong = await timed(user, 'not-the-password-1');
+    const adminLogin = await timed(admin, ADMIN_PASSWORD);
+    const modLogin = await timed(mod, MOD_PASSWORD);
+    assert.equal(wrong.res.status, 401);
+    assert.equal(wrong.res.data.error, 'wrong password');
+    assert.equal(adminLogin.res.data.role, 'admin');
+    assert.equal(modLogin.res.data.role, 'mod');
+    const times = [wrong.ms, adminLogin.ms, modLogin.ms];
+    assert.ok(times.every((ms) => ms >= 850), `every attempt is delayed ~1s: ${times}`);
+    assert.ok(Math.max(...times) - Math.min(...times) < 600, `timings do not reveal the match: ${times}`);
+
+    const adminPoll = await admin.poll({ since: 0, v: -1 });
+    const modPoll = await mod.poll({ since: 0, v: -1 });
+    assert.equal(adminPoll.data.you.role, 'admin');
+    assert.equal(adminPoll.data.you.mod, true, 'admin is a superset of mod');
+    assert.equal(modPoll.data.you.role, 'mod');
+    const adminSid = adminPoll.data.sid;
+    const modSid = modPoll.data.sid;
+
+    // Reserved names (incl. look-alikes) cannot be chosen.
+    for (const nick of ['admin', 'Administrator', 'ADMIN', 'owner', 'root', 'system', 'adm1n', 'r00t', '0wner']) {
+      const res = await user.nick(nick);
+      assert.equal(res.data.error, 'reserved', `nick ${nick} must be reserved`);
+    }
+
+    // Forged role fields in a send are ignored.
+    await user.sendJson({ m: { p: 'forged admin' }, role: 'admin', mod: true });
+    await admin.sendJson({ m: { p: 'from admin' } });
+    await mod.sendJson({ m: { p: 'from mod' } });
+    const seen = await user.poll({ since: 0, v: -1 });
+    const forgedMsg = seen.data.messages.find((m) => m.text === 'forged admin');
+    assert.equal(forgedMsg.role, null);
+    assert.equal(forgedMsg.mod, false);
+    const adminMsg = seen.data.messages.find((m) => m.text === 'from admin');
+    assert.equal(adminMsg.role, 'admin');
+    const modMsg = seen.data.messages.find((m) => m.text === 'from mod');
+    assert.equal(modMsg.role, 'mod');
+
+    // Server-rendered badges: admin message carries ONLY the ADMIN badge.
+    const html = (await user.page('/r/lobby')).html;
+    const articleOf = (id) => {
+      const start = html.indexOf(`data-id="${id}"`);
+      return html.slice(Math.max(0, start - 60), html.indexOf('</article>', start));
+    };
+    assert.ok(articleOf(adminMsg.id).includes('badge badge-admin'), 'admin badge on admin message');
+    assert.ok(!articleOf(adminMsg.id).includes('badge-mod'), 'no MODERATOR badge alongside ADMIN');
+    assert.ok(articleOf(modMsg.id).includes('badge-mod'), 'moderator badge stays for mods');
+
+    // A second moderator session.
+    assert.equal((await mod2.loginMod(MOD_PASSWORD)).data.role, 'mod');
+    const mod2Sid = (await mod2.poll({ since: 0, v: -1 })).data.sid;
+
+    // A mod cannot kick/mute/ban/revoke an admin or another moderator.
+    for (const action of ['kick', 'mute', 'ban', 'revoke']) {
+      assert.equal((await mod.mod({ action, sid: adminSid })).status, 403, `mod ${action} admin`);
+      assert.equal((await mod.mod({ action, sid: mod2Sid })).status, 403, `mod ${action} mod`);
+    }
+    assert.equal((await admin.poll({ since: 0, v: -1 })).data.you.role, 'admin');
+    assert.equal((await mod2.poll({ since: 0, v: -1 })).data.you.role, 'mod');
+
+    // Admin can mute/unmute a moderator.
+    assert.equal((await admin.mod({ action: 'mute', sid: mod2Sid })).status, 200);
+    assert.equal((await mod2.sendJson({ m: { p: 'muted by admin' } })).status, 403);
+    assert.equal((await admin.mod({ action: 'unmute', sid: mod2Sid })).status, 200);
+    assert.equal((await mod2.sendJson({ m: { p: 'unmuted by admin' } })).status, 200);
+
+    // Admin can revoke a moderator ("remove mod"), then they can log in again.
+    assert.equal((await admin.mod({ action: 'revoke', sid: mod2Sid })).status, 200);
+    assert.equal((await mod2.poll({ since: 0, v: -1 })).data.you.role, null);
+    assert.equal((await mod2.loginMod(MOD_PASSWORD)).data.role, 'mod');
+
+    // Admin can kick a moderator: session and grant both go.
+    const mod2Handle = (await mod2.poll({ since: 0, v: -1 })).data.you.handle;
+    assert.equal((await admin.mod({ action: 'kick', sid: mod2Sid })).status, 200);
+    const kicked = await mod2.poll({ since: 0, v: -1 });
+    assert.equal(kicked.data.you.role, null);
+    assert.notEqual(kicked.data.you.handle, mod2Handle);
+
+    // Admin can ban a moderator outright.
+    const mod3 = httpClient(srv.base, 'lobby');
+    await mod3.page('/r/lobby');
+    assert.equal((await mod3.loginMod(MOD_PASSWORD)).data.role, 'mod');
+    const mod3Sid = (await mod3.poll({ since: 0, v: -1 })).data.sid;
+    assert.equal((await admin.mod({ action: 'ban', sid: mod3Sid })).status, 200);
+    assert.equal((await mod3.poll({ since: 0, v: -1 })).status, 403);
+
+    // No-JS /mod page as admin: ADMIN badge, diagnostics, Remove mod forms.
+    const modPageHtml = (await admin.page('/mod?room=lobby')).html;
+    assert.ok(modPageHtml.includes('badge badge-admin'));
+    assert.ok(modPageHtml.includes('Diagnostics'));
+    assert.ok(modPageHtml.includes('Remove mod'), 'admin sees remove-mod controls');
+    const revoked = await admin.postFormTo('/r/lobby/mod', { action: 'revoke', sid: modSid });
+    assert.equal(revoked.status, 303);
+    assert.equal((await mod.poll({ since: 0, v: -1 })).data.you.role, null, 'form revoke works');
+
+    // Admin rights apply in private rooms too; content stays ciphertext.
+    const slug = randomSlug();
+    await createRoom(srv.base, slug);
+    const priv = httpClient(srv.base, slug);
+    priv.jar.set('umbra_sid', admin.jar.get('umbra_sid'));
+    await priv.page();
+    const privPoll = await priv.poll({ since: 0, v: -1 });
+    assert.equal(privPoll.data.you.role, 'admin');
+    const enc = await priv.sendJson({
+      m: { k: 'aes-gcm', iv: randomBytes(12).toString('base64url'), ct: randomBytes(24).toString('base64url') },
+    });
+    assert.equal(enc.status, 200);
+    const encPoll = await priv.poll({ since: enc.data.id - 1, v: -1 });
+    assert.equal(encPoll.data.messages[0].role, 'admin');
+    assert.equal(encPoll.data.messages[0].kind, 'enc', 'admin still sees only ciphertext in private rooms');
+
+    // Passwords never leak into responses or server logs.
+    assert.ok(!srv.getLogs().includes(ADMIN_PASSWORD));
+    assert.ok(!srv.getLogs().includes(MOD_PASSWORD));
+  } finally {
+    await srv.stop();
+  }
+});
+
+test('changing one password revokes only that role\'s sessions', async () => {
+  const ADMIN_PASSWORD = 'owner-admin-password-123';
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'umbra-rotate-'));
+  const modFile = path.join(dir, 'mod-password-hash');
+  const adminFile = path.join(dir, 'admin-password-hash');
+  writeModPasswordFile(MOD_PASSWORD, modFile);
+  writeModPasswordFile(ADMIN_PASSWORD, adminFile);
+  const srv = await startServer({
+    UMBRA_MOD_PASSWORD_FILE: modFile,
+    UMBRA_ADMIN_PASSWORD_FILE: adminFile,
+    UMBRA_MOD_DELAY_MS: '20',
+  });
+  try {
+    const admin = httpClient(srv.base, 'lobby');
+    const mod = httpClient(srv.base, 'lobby');
+    await admin.page('/r/lobby');
+    await mod.page('/r/lobby');
+    assert.equal((await admin.loginMod(ADMIN_PASSWORD)).data.role, 'admin');
+    assert.equal((await mod.loginMod(MOD_PASSWORD)).data.role, 'mod');
+
+    // Rotate MOD: mod sessions die, admin sessions survive.
+    writeModPasswordFile('rotated-mod-password-1', modFile);
+    assert.equal((await mod.poll({ since: 0, v: -1 })).data.you.role, null);
+    assert.equal((await admin.poll({ since: 0, v: -1 })).data.you.role, 'admin');
+    assert.equal((await mod.loginMod('rotated-mod-password-1')).data.role, 'mod');
+
+    // Rotate ADMIN: admin sessions die, mod sessions survive.
+    writeModPasswordFile('rotated-admin-password-1', adminFile);
+    assert.equal((await admin.poll({ since: 0, v: -1 })).data.you.role, null);
+    assert.equal((await mod.poll({ since: 0, v: -1 })).data.you.role, 'mod');
+    assert.equal((await admin.loginMod('rotated-admin-password-1')).data.role, 'admin');
+  } finally {
+    await srv.stop();
+  }
+});
+
+test('clear-lockout script resets a triggered lockout locally', async () => {
+  const passwordFile = writeModPasswordFile(MOD_PASSWORD);
+  const clearFile = path.join(path.dirname(passwordFile), 'mod-lockout-clear');
+  const srv = await startServer({
+    UMBRA_MOD_PASSWORD_FILE: passwordFile,
+    UMBRA_MOD_CLEAR_FILE: clearFile,
+    UMBRA_MOD_DELAY_MS: '20',
+    UMBRA_MOD_LOCK_BASE_MS: '60000',
+  });
+  try {
+    const c = httpClient(srv.base, 'lobby');
+    await c.page('/r/lobby');
+    for (let i = 0; i < 5; i += 1) {
+      assert.equal((await c.loginMod(`wrong-${i}`)).status, 401);
+    }
+    assert.equal((await c.loginMod(MOD_PASSWORD)).status, 429, 'locked out before clearing');
+
+    const run = spawnSync('bash', ['scripts/clear-lockout.sh'], {
+      cwd: root,
+      env: { ...process.env, UMBRA_MOD_CLEAR_FILE: clearFile },
+      encoding: 'utf8',
+    });
+    assert.equal(run.status, 0, run.stderr);
+    assert.match(run.stdout, /Mod lockout cleared\./);
+
+    assert.equal((await c.loginMod(MOD_PASSWORD)).status, 200, 'lockout cleared locally');
   } finally {
     await srv.stop();
   }

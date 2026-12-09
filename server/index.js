@@ -2,7 +2,7 @@ import Fastify from 'fastify';
 import fastifyStatic from '@fastify/static';
 import formbody from '@fastify/formbody';
 import { randomBytes, randomInt, scrypt, timingSafeEqual } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import os from 'node:os';
@@ -83,6 +83,12 @@ const COOKIE_NAME = 'umbra_sid';
 // login disabled ("mod not configured").
 const MOD_PASSWORD_FILE =
   process.env.UMBRA_MOD_PASSWORD_FILE || path.join(os.homedir(), '.umbra', 'mod-password-hash');
+// Owner password: strictly above moderator. Missing file = admin login off.
+const ADMIN_PASSWORD_FILE =
+  process.env.UMBRA_ADMIN_PASSWORD_FILE || path.join(os.homedir(), '.umbra', 'admin-password-hash');
+// Local shell-only lockout reset: touching this file clears the global lockout.
+const MOD_CLEAR_FILE =
+  process.env.UMBRA_MOD_CLEAR_FILE || path.join(path.dirname(MOD_PASSWORD_FILE), 'mod-lockout-clear');
 const MOD_TTL_MS = envInt('UMBRA_MOD_TTL_MS', 12 * 60 * 60 * 1000);
 const MOD_DELAY_MS = envInt('UMBRA_MOD_DELAY_MS', 1000); // constant delay on every login attempt
 const MOD_MAX_FAILS = envInt('UMBRA_MOD_MAX_FAILS', 5);
@@ -176,9 +182,12 @@ function validSlug(slug) {
 //   scrypt$N$r$p$<salt base64>$<hash base64>
 // The plaintext password is never stored, logged, or echoed.
 const scryptAsync = promisify(scrypt);
-const modGrants = new Map(); // session token -> moderator expiry (now()-clock)
+const modGrants = new Map(); // session token -> { role: 'mod'|'admin', expires }
 let modRecord = null;
 let modRecordRaw = null; // null = not loaded yet
+let adminRecord = null;
+let adminRecordRaw = null; // null = not loaded yet
+let modLockClearSeen = null; // mtime of the lockout-clear file at last check
 let modFailures = []; // timestamps (now()-clock) of recent failures
 let modLockUntil = 0;
 let modLockLevel = 0;
@@ -211,12 +220,15 @@ function parseModRecord(raw) {
   return { salt, hash, N, r, p };
 }
 
-function revokeAllModSessions() {
-  modGrants.clear();
+function revokeRoleSessions(roleToRevoke) {
+  for (const [sid, grant] of modGrants) {
+    if (grant.role === roleToRevoke) modGrants.delete(sid);
+  }
   for (const room of rooms.values()) {
     let changed = false;
     for (const session of room.sessions.values()) {
-      if (session.isMod) {
+      if (session.role === roleToRevoke) {
+        session.role = null;
         session.isMod = false;
         session.modExpiresAt = null;
         changed = true;
@@ -226,37 +238,89 @@ function revokeAllModSessions() {
   }
 }
 
-// Re-read the hash file. A changed hash (password rotation, or removal)
-// revokes every live moderator session immediately.
-function refreshModConfig() {
+function readPasswordRecord(file) {
   let raw = '';
   try {
-    raw = readFileSync(MOD_PASSWORD_FILE, 'utf8');
+    raw = readFileSync(file, 'utf8');
   } catch {
     raw = '';
   }
-  if (modRecordRaw === null) {
-    modRecordRaw = raw;
-    modRecord = parseModRecord(raw);
-    return modRecord;
+  return { raw, record: parseModRecord(raw) };
+}
+
+// A local shell user (scripts/clear-lockout.sh) touches this file to reset
+// the global brute-force lockout. Checked on every config refresh.
+function checkLockoutClearFile() {
+  let mtime = 0;
+  try {
+    mtime = statSync(MOD_CLEAR_FILE).mtimeMs;
+  } catch {
+    mtime = 0;
   }
-  if (raw !== modRecordRaw) {
-    modRecordRaw = raw;
-    modRecord = parseModRecord(raw);
+  if (modLockClearSeen === null) {
+    modLockClearSeen = mtime;
+    return;
+  }
+  if (mtime > modLockClearSeen) {
+    modLockClearSeen = mtime;
     modFailures = [];
     modLockUntil = 0;
     modLockLevel = 0;
-    revokeAllModSessions();
   }
-  return modRecord;
+}
+
+// Re-read both password files. A changed hash (rotation, or removal) revokes
+// only that role's live sessions immediately.
+function refreshPasswordConfig() {
+  checkLockoutClearFile();
+  if (modRecordRaw === null) {
+    const m = readPasswordRecord(MOD_PASSWORD_FILE);
+    modRecordRaw = m.raw;
+    modRecord = m.record;
+    const a = readPasswordRecord(ADMIN_PASSWORD_FILE);
+    adminRecordRaw = a.raw;
+    adminRecord = a.record;
+    return { modRecord, adminRecord };
+  }
+  if (modRecordRaw !== null) {
+    const m = readPasswordRecord(MOD_PASSWORD_FILE);
+    if (m.raw !== modRecordRaw) {
+      modRecordRaw = m.raw;
+      modRecord = m.record;
+      modFailures = [];
+      modLockUntil = 0;
+      modLockLevel = 0;
+      revokeRoleSessions('mod');
+    }
+  }
+  if (adminRecordRaw !== null) {
+    const a = readPasswordRecord(ADMIN_PASSWORD_FILE);
+    if (a.raw !== adminRecordRaw) {
+      adminRecordRaw = a.raw;
+      adminRecord = a.record;
+      modFailures = [];
+      modLockUntil = 0;
+      modLockLevel = 0;
+      revokeRoleSessions('admin');
+    }
+  }
+  return { modRecord, adminRecord };
+}
+
+function refreshModConfig() {
+  return refreshPasswordConfig().modRecord;
+}
+
+function passwordsConfigured() {
+  const records = refreshPasswordConfig();
+  return records.modRecord !== null || records.adminRecord !== null;
 }
 
 function modConfiguredNow() {
-  return refreshModConfig() !== null;
+  return passwordsConfigured();
 }
 
-async function verifyModPassword(password) {
-  const record = refreshModConfig();
+async function verifyRecord(record, password) {
   if (!record || typeof password !== 'string') return false;
   try {
     const derived = await scryptAsync(password, record.salt, record.hash.length, {
@@ -269,6 +333,10 @@ async function verifyModPassword(password) {
   } catch {
     return false;
   }
+}
+
+async function verifyModPassword(password) {
+  return verifyRecord(refreshPasswordConfig().modRecord, password);
 }
 
 // Global brute-force state: every visitor looks like the same IP over Tor,
@@ -298,37 +366,48 @@ async function waitModDelay(startedReal) {
   if (wait > 0) await sleepReal(wait);
 }
 
-// A session token's moderator grant is instance-wide and expires after
-// MOD_TTL_MS. Syncing is how "rights in every room" works without tying
-// anything to a connection.
+// A session token's role grant is instance-wide and expires after MOD_TTL_MS.
+// Syncing is how "rights in every room" works without tying anything to a
+// connection. A session has exactly one role; the client never decides it.
 function syncModGrant(session) {
-  if (!session) return false;
-  const expires = modGrants.get(session.sid);
-  if (expires && expires <= now()) {
-    modGrants.delete(session.sid);
+  if (!session) return null;
+  const grant = modGrants.get(session.sid);
+  if (!grant || grant.expires <= now()) {
+    if (grant) modGrants.delete(session.sid);
+    session.role = null;
     session.isMod = false;
     session.modExpiresAt = null;
-    return false;
+    return null;
   }
-  if (expires) {
-    session.isMod = true;
-    session.modExpiresAt = expires;
-    return true;
-  }
-  session.isMod = false;
-  session.modExpiresAt = null;
-  return false;
+  session.role = grant.role;
+  session.isMod = true;
+  session.modExpiresAt = grant.expires;
+  return grant.role;
+}
+
+function effectiveRole(session) {
+  return session ? syncModGrant(session) : null;
 }
 
 function effectiveMod(session) {
-  return !!session && syncModGrant(session);
+  return effectiveRole(session) !== null;
+}
+
+function grantRole(session, role) {
+  const expires = now() + MOD_TTL_MS;
+  modGrants.set(session.sid, { role, expires });
+  session.role = role;
+  session.isMod = true;
+  session.modExpiresAt = expires;
+  return expires;
 }
 
 function clearModForSid(sid) {
   modGrants.delete(sid);
   for (const room of rooms.values()) {
     const session = room.sessions.get(sid);
-    if (session && session.isMod) {
+    if (session && (session.role || session.isMod)) {
+      session.role = null;
       session.isMod = false;
       session.modExpiresAt = null;
       bumpState(room);
@@ -437,13 +516,15 @@ function presentMembers(room, { includeSid = false } = {}) {
     members.push({
       handle: session.handle,
       color: session.color,
-      mod: effectiveMod(session),
+      mod: effectiveRole(session) !== null,
+      role: effectiveRole(session),
       state: s,
       muted: session.muted === true,
       kind: 'session',
       ...(includeSid
         ? {
             sid: session.sid,
+            role: effectiveRole(session),
             sinceInteractionSec: Math.max(0, Math.round((t - (session.lastActiveAt ?? session.lastSeen)) / 1000)),
             sincePollSec: Math.max(0, Math.round((t - session.lastSeen) / 1000)),
             visible: session.visible,
@@ -461,12 +542,14 @@ function presentMembers(room, { includeSid = false } = {}) {
       handle,
       color: poster?.color ?? 0,
       mod: poster?.mod === true,
+      role: poster?.mod === true ? 'mod' : null,
       state: s,
       muted: room.mutedHandles.has(handle),
       kind: 'plain',
       ...(includeSid
         ? {
             sid: null,
+            role: poster?.mod === true ? 'mod' : null,
             sinceInteractionSec: Math.max(0, Math.round((t - (poster?.ts ?? t)) / 1000)),
             sincePollSec: Math.max(0, Math.round((t - (poster?.ts ?? t)) / 1000)),
             visible: null,
@@ -498,6 +581,7 @@ function publicMembers(room) {
     handle: m.handle,
     color: m.color,
     mod: m.mod,
+    role: m.role || null,
     state: m.state,
     kind: m.kind,
   }));
@@ -623,7 +707,7 @@ function requestToken(req, fallbackToken = '') {
 // Resolve (or create) the caller's session. Returns { banned } for a banned
 // token, otherwise { session, token, minted }.
 function ensureSession(req, reply, room, { touch = true, bodyToken = '' } = {}) {
-  refreshModConfig();
+  refreshPasswordConfig();
   let token = requestToken(req, bodyToken);
   let minted = false;
   if (!token) {
@@ -639,6 +723,7 @@ function ensureSession(req, reply, room, { touch = true, bodyToken = '' } = {}) 
       handle: null,
       color: null,
       isMod: false,
+      role: null,
       modExpiresAt: null,
       muted: false,
       lastSeen: now(),
@@ -786,6 +871,7 @@ function publicMessage(m) {
     handle: m.handle,
     color: m.color,
     kind: m.kind,
+    role: m.role || (m.mod === true ? 'mod' : null),
     mod: m.mod === true,
     ts: m.ts,
   };
@@ -813,7 +899,7 @@ function buildPoll(room, sinceRaw, session, sinceVersion) {
   const payload = {
     ok: true,
     sid: session.sid,
-    modConfigured: modRecord !== null,
+    modConfigured: modRecord !== null || adminRecord !== null,
     v: room.stateVersion,
     cursor: room.seq,
     messages: messages.slice(-200),
@@ -826,7 +912,8 @@ function buildPoll(room, sinceRaw, session, sinceVersion) {
     you: {
       handle: session.handle,
       color: session.color,
-      mod: effectiveMod(session),
+      role: effectiveRole(session),
+      mod: effectiveRole(session) !== null,
       muted: session.muted === true,
     },
     locked: room.locked === true,
@@ -901,8 +988,9 @@ app.get('/r/:slug', async (req, reply) => {
     locked: room.locked === true,
     kind: room.kind,
     refreshSeconds: NOJS_REFRESH_S,
+    role: effectiveRole(session),
     isMod: effectiveMod(session),
-    modConfigured: modRecord !== null,
+    modConfigured: modRecord !== null || adminRecord !== null,
   });
 });
 
@@ -1163,7 +1251,8 @@ async function handleSend(req, reply) {
   // Moderator badge comes only from the session's verified flag. Any
   // password/token/role fields in a send body are ignored: POST to
   // /mod/login first.
-  const isMod = effectiveMod(session);
+  const senderRole = effectiveRole(session);
+  const isMod = senderRole !== null;
 
   room.seq += 1;
   const message = {
@@ -1173,6 +1262,7 @@ async function handleSend(req, reply) {
     color: session.color,
     ...envelope,
     // Server-stamped from the verified session state only.
+    role: senderRole,
     mod: isMod === true,
     ts: now(),
   };
@@ -1284,7 +1374,8 @@ async function handleModLogin(req, reply) {
         onion,
         rooms: roomSummaries(),
         room,
-        configured: modRecord !== null,
+        configured: modRecord !== null || adminRecord !== null,
+        role: session ? effectiveRole(session) : null,
         isMod: session ? effectiveMod(session) : false,
         error,
         members: session && effectiveMod(session) ? modMembers(room) : publicMembers(room),
@@ -1302,18 +1393,26 @@ async function handleModLogin(req, reply) {
   });
   if (resolved.banned) return fail(401, 'wrong password');
   session = resolved.session;
-  refreshModConfig();
+  const records = refreshPasswordConfig();
 
   if (modLockedOut()) return fail(429, 'too many attempts, try later');
-  if (!modRecord) return fail(403, 'mod not configured');
+  if (!records.modRecord && !records.adminRecord) return fail(403, 'mod not configured');
 
   if (!session.handle) {
     assignHandle(room, session, formField(req.body?.handle), req.body?.color);
   }
 
   const password = typeof req.body?.password === 'string' ? req.body.password : '';
-  const ok = await verifyModPassword(password);
-  if (!ok) {
+  // Both hashes are checked on every attempt (admin first, then mod) so the
+  // response time never reveals which one matched — or whether an admin
+  // password exists at all. The constant delay pads the total either way.
+  let adminOk = false;
+  let modOk = false;
+  if (records.adminRecord) adminOk = await verifyRecord(records.adminRecord, password);
+  if (records.modRecord) modOk = await verifyRecord(records.modRecord, password);
+  const role = adminOk ? 'admin' : modOk ? 'mod' : null;
+
+  if (!role) {
     recordModFailure();
     return fail(401, 'wrong password');
   }
@@ -1321,10 +1420,7 @@ async function handleModLogin(req, reply) {
   modFailures = [];
   modLockLevel = 0;
   modLockUntil = 0;
-  const expires = now() + MOD_TTL_MS;
-  modGrants.set(session.sid, expires);
-  session.isMod = true;
-  session.modExpiresAt = expires;
+  grantRole(session, role);
   session.lastSeen = now();
   reply.header('set-cookie', cookieHeader(room, session.sid));
   bumpState(room);
@@ -1333,7 +1429,7 @@ async function handleModLogin(req, reply) {
   if (wantsHtml) {
     return reply.code(303).header('location', `/r/${room.slug}`).send();
   }
-  return reply.send({ ok: true, mod: true, configured: true });
+  return reply.send({ ok: true, role });
 }
 
 async function handleModLogout(req, reply) {
@@ -1347,6 +1443,7 @@ async function handleModLogout(req, reply) {
   const sid = resolved.session?.sid || resolved.token || requestToken(req, formField(req.body?.sid));
   if (sid) clearModForSid(sid);
   if (resolved.session) {
+    resolved.session.role = null;
     resolved.session.isMod = false;
     resolved.session.modExpiresAt = null;
   }
@@ -1354,7 +1451,7 @@ async function handleModLogout(req, reply) {
   if (wantsHtmlRequest(req)) {
     return reply.code(303).header('location', `/r/${room.slug}`).send();
   }
-  return reply.send({ ok: true, mod: false });
+  return reply.send({ ok: true, role: null });
 }
 
 app.post('/mod/login', handleModLogin);
@@ -1383,13 +1480,15 @@ app.get('/mod', async (req, reply) => {
   if (!session.handle) {
     assignHandle(room, session, typeof req.query?.h === 'string' ? req.query.h : '', req.query?.c);
   }
-  const isMod = effectiveMod(session);
+  const role = effectiveRole(session);
+  const isMod = role !== null;
   reply.type('text/html; charset=utf-8');
   return modPage({
     onion,
     rooms: roomSummaries(),
     room,
-    configured: modRecord !== null,
+    configured: modRecord !== null || adminRecord !== null,
+    role,
     isMod,
     error: '',
     members: isMod ? modMembers(room) : publicMembers(room),
@@ -1427,13 +1526,16 @@ app.post('/r/:slug/mod', async (req, reply) => {
 
   const wantsHtml = wantsHtmlRequest(req);
 
-  // Authorization is the session's moderator flag alone: set only by a
+  // Authorization is the session's verified role alone: set only by a
   // successful POST /mod/login, expired after 12h, revoked on Leave mod or
-  // on a password change. Client-supplied role/token fields are ignored.
+  // on the relevant password change. Client-supplied role/token fields are
+  // ignored. Moderators may act on plain members; only an admin may act on
+  // a moderator or another admin, and only an admin may revoke a grant.
   const resolved = ensureSession(req, reply, room);
   if (resolved.banned) return reply.code(403).send({ ok: false, error: 'banned' });
   const session = resolved.session;
-  if (!effectiveMod(session)) {
+  const actorRole = effectiveRole(session);
+  if (!actorRole) {
     if (wantsHtml) {
       return reply.code(303).header('location', `/mod?room=${room.slug}`).send();
     }
@@ -1442,6 +1544,23 @@ app.post('/r/:slug/mod', async (req, reply) => {
 
   const action = formField(req.body?.action);
   const target = resolveTarget(room, req.body);
+  const targetRole = target.session ? effectiveRole(target.session) : null;
+  const denyAction = (error = 'forbidden') => {
+    if (wantsHtml) {
+      return reply.code(303).header('location', `/mod?room=${room.slug}`).send();
+    }
+    return reply.code(403).send({ ok: false, error });
+  };
+
+  if (['kick', 'mute', 'unmute', 'ban'].includes(action)) {
+    if (target.session && target.session === session) {
+      return denyAction('cannot moderate yourself');
+    }
+    if (actorRole === 'mod' && targetRole) return denyAction();
+  }
+  if ((action === 'revoke' || action === 'remove-mod') && actorRole !== 'admin') {
+    return denyAction();
+  }
 
   switch (action) {
     case 'delete': {
@@ -1471,6 +1590,11 @@ app.post('/r/:slug/mod', async (req, reply) => {
     case 'notice':
       room.notice = String(formField(req.body?.text) || '').slice(0, MAX_NOTICE_CHARS);
       break;
+    case 'revoke':
+    case 'remove-mod':
+      if (target.session) clearModForSid(target.session.sid);
+      else if (target.sid) clearModForSid(target.sid);
+      break;
     case 'mute':
     case 'unmute':
       if (target.session) {
@@ -1482,8 +1606,11 @@ app.post('/r/:slug/mod', async (req, reply) => {
       break;
     case 'kick':
       if (target.session) {
-        room.sessions.delete(target.session.sid);
+        const kickedSid = target.session.sid;
+        room.sessions.delete(kickedSid);
         room.handles.delete(target.session.handle);
+        // A kicked role holder does not regain the role by returning.
+        clearModForSid(kickedSid);
       } else if (target.handle) {
         room.kickedHandles.add(target.handle);
         room.posters.delete(target.handle);
@@ -1491,10 +1618,12 @@ app.post('/r/:slug/mod', async (req, reply) => {
       break;
     case 'ban':
       if (target.session) {
-        room.bannedSids.add(target.session.sid);
+        const bannedSid = target.session.sid;
+        room.bannedSids.add(bannedSid);
         room.bannedHandles.add(target.session.handle);
-        room.sessions.delete(target.session.sid);
+        room.sessions.delete(bannedSid);
         room.handles.delete(target.session.handle);
+        clearModForSid(bannedSid);
       } else if (target.handle) {
         room.bannedHandles.add(target.handle);
         room.posters.delete(target.handle);
@@ -1509,7 +1638,7 @@ app.post('/r/:slug/mod', async (req, reply) => {
       }
       destroyRoom(room);
       if (wantsHtml) {
-        return reply.code(303).header('location', '/welcome').send();
+        return reply.code(303).header('location', '/').send();
       }
       return reply.send({ ok: true });
     default:
@@ -1602,11 +1731,12 @@ setInterval(() => {
     }
     // Expired moderator grants lose the badge on the next expiry sweep.
     let modChanged = false;
-    for (const [sid, expires] of modGrants) {
-      if (expires <= t) {
+    for (const [sid, grant] of modGrants) {
+      if (grant.expires <= t) {
         modGrants.delete(sid);
         const granted = room.sessions.get(sid);
-        if (granted && granted.isMod) {
+        if (granted && granted.role) {
+          granted.role = null;
           granted.isMod = false;
           granted.modExpiresAt = null;
           modChanged = true;
@@ -1635,7 +1765,7 @@ function healthPayload() {
     messages: [...rooms.values()].reduce((n, r) => n + r.messages.length, 0),
     sessions: [...rooms.values()].reduce((n, r) => n + r.sessions.size, 0),
     waiters: [...rooms.values()].reduce((n, r) => n + r.waiters.size, 0),
-    modConfigured: refreshModConfig() !== null,
+    modConfigured: passwordsConfigured(),
     uptime: Math.floor((now() - startedAt) / 1000),
     onion: Boolean(onion),
   };

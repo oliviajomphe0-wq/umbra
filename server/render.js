@@ -31,12 +31,16 @@ function fmtUtc(ts) {
 // Server-stamped moderator badge. Only ever emitted when the server itself
 // verified the connection/post (message.mod === true) — never from client
 // input.
+export function adminBadgeHtml() {
+  return `<span class="badge badge-admin"><svg viewBox="0 0 16 16" width="12" height="12" fill="currentColor" aria-hidden="true"><path d="M2 11h12l1-6-3.5 2.5L8 3 4.5 7.5 1 5z"/></svg>ADMIN</span>`;
+}
+
 export function modBadgeHtml() {
   return `<span class="badge-mod" title="Verified moderator"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path fill="currentColor" d="M12 2.5 20 5.8v6.1c0 4.8-3.2 8.1-8 9.6-4.8-1.5-8-4.8-8-9.6V5.8L12 2.5z"/></svg>MODERATOR</span>`;
 }
 
 function memberChipHtml(member) {
-  const badge = member.mod ? ` ${modBadgeHtml()}` : '';
+  const badge = member.role === 'admin' ? ` ${adminBadgeHtml()}` : member.mod ? ` ${modBadgeHtml()}` : '';
   const st = member.state;
   const tag =
     st === 'joined'
@@ -299,7 +303,7 @@ function messageHtml(m, isLobby = false) {
   // the whole room is public plaintext, labeled once in the header instead.
   const plainTag = locked || isLobby ? '' : ' <span class="plain-tag" title="This message was not encrypted">UNENCRYPTED</span>';
   // Badge is added here, server-side, only from the server-stamped flag.
-  const modBadge = m.mod === true ? ` ${modBadgeHtml()}` : '';
+  const modBadge = m.role === 'admin' ? ` ${adminBadgeHtml()}` : m.mod === true ? ` ${modBadgeHtml()}` : '';
   return `<article class="msg" data-id="${esc(m.id)}">
   <span class="avatar dot-${Number(m.color) || 0}" aria-hidden="true"></span>
   <div class="msg-main">
@@ -312,7 +316,7 @@ function messageHtml(m, isLobby = false) {
 </article>`;
 }
 
-export function roomPage({ onion, rooms, room, handle, color, present, away = 0, members = [], notice = '', locked = false, kind = 'private', refreshSeconds = 20, isMod = false, modConfigured = false }) {
+export function roomPage({ onion, rooms, room, handle, color, present, away = 0, members = [], notice = '', locked = false, kind = 'private', refreshSeconds = 20, isMod = false, role = null, modConfigured = false }) {
   const isLobby = kind === 'lobby';
   const recent = room.messages.slice(-80);
   // Persistent UNENCRYPTED marker in the header.
@@ -349,7 +353,7 @@ export function roomPage({ onion, rooms, room, handle, color, present, away = 0,
       <span class="pill away-count" id="presence-away"${away > 0 ? '' : ' hidden'}>+${away} away</span>
       ${plainPill}
       ${lockedPill}
-      <span id="mod-badge-slot"${isMod ? '' : ' hidden'}>${modBadgeHtml()}</span>
+      <span id="mod-badge-slot"${isMod ? '' : ' hidden'}>${role === 'admin' ? adminBadgeHtml() : modBadgeHtml()}</span>
       <span class="pill mono">24h ttl</span>
     </div>
     <div class="room-actions">
@@ -443,7 +447,9 @@ export function roomPage({ onion, rooms, room, handle, color, present, away = 0,
           : `<span class="you" id="you"><span class="avatar dot-${Number(color) || 0}" aria-hidden="true"></span><span id="you-handle">${esc(handle)}</span></span>`}
         <span class="composer-right">
           <span class="charcount" id="charcount">0 / 2000</span>
-          ${isMod
+          ${role === 'admin'
+            ? `<button class="mod-btn is-on is-admin" id="mod-btn" type="button" aria-label="Leave moderator mode">${shieldSvg()}<span class="mod-btn-label">ADMIN ON</span></button>`
+            : isMod
             ? `<button class="mod-btn is-on" id="mod-btn" type="button" aria-label="Leave moderator mode">${shieldSvg()}<span class="mod-btn-label">MOD ON</span></button>`
             : modConfigured
               ? `<button class="mod-btn" id="mod-btn" type="button" aria-label="Moderator login">${shieldSvg()}<span class="mod-btn-label">MOD</span></button>`
@@ -479,7 +485,8 @@ export function roomPage({ onion, rooms, room, handle, color, present, away = 0,
 // No-JS moderator page (/mod?room=<slug>): password login, and — for a
 // moderator session — the same controls as forms. Password handling happens
 // only in the POST body; nothing secret ever lands in a URL.
-export function modPage({ onion, rooms, room, configured, isMod, error = '', members = [] }) {
+export function modPage({ onion, rooms, room, configured, isMod, role = null, error = '', members = [] }) {
+  const viewerRole = role || (isMod ? 'mod' : null);
   const slug = room.slug;
   const errorHtml = error ? `<p class="mod-error" id="mod-error">${esc(error)}</p>` : '';
 
@@ -487,7 +494,7 @@ export function modPage({ onion, rooms, room, configured, isMod, error = '', mem
   if (!configured) {
     section = `<p class="mod-error">mod not configured</p>
     <p class="lede">No moderator password is set on this instance yet. The operator can set one with <code>scripts/set-mod-password.sh</code> and restart Umbra.</p>`;
-  } else if (!isMod) {
+  } else if (!viewerRole) {
     section = `${errorHtml}
     <form class="mod-page-form" method="post" action="/r/${esc(slug)}/mod/login">
       <label class="mod-field">Password
@@ -504,13 +511,20 @@ export function modPage({ onion, rooms, room, configured, isMod, error = '', mem
             : `<input type="hidden" name="handle" value="${esc(member.handle)}">`;
           const muteAction = member.muted ? 'unmute' : 'mute';
           const muteLabel = member.muted ? 'Unmute' : 'Mute';
+          const targetRole = member.role || (member.mod ? 'mod' : null);
+          const canAct = viewerRole === 'admin' || !targetRole;
+          const memberActs = canAct
+            ? `<form method="post" action="/r/${esc(slug)}/mod">${target}<input type="hidden" name="action" value="kick"><button class="btn btn-ghost btn-sm" type="submit">Kick</button></form>
+              <form method="post" action="/r/${esc(slug)}/mod">${target}<input type="hidden" name="action" value="${muteAction}"><button class="btn btn-ghost btn-sm" type="submit">${muteLabel}</button></form>
+              <form method="post" action="/r/${esc(slug)}/mod">${target}<input type="hidden" name="action" value="ban"><button class="btn btn-ghost btn-sm btn-danger" type="submit">Ban</button></form>`
+            : '';
+          const revokeAct = viewerRole === 'admin' && targetRole
+            ? `<form method="post" action="/r/${esc(slug)}/mod">${target}<input type="hidden" name="action" value="revoke"><button class="btn btn-ghost btn-sm" type="submit">Remove mod</button></form>`
+            : '';
           return `<div class="mod-row">
             <span class="member-handle">${esc(member.handle)}</span>
-            <span class="mod-row-actions">
-              <form method="post" action="/r/${esc(slug)}/mod">${target}<input type="hidden" name="action" value="kick"><button class="btn btn-ghost btn-sm" type="submit">Kick</button></form>
-              <form method="post" action="/r/${esc(slug)}/mod">${target}<input type="hidden" name="action" value="${muteAction}"><button class="btn btn-ghost btn-sm" type="submit">${muteLabel}</button></form>
-              <form method="post" action="/r/${esc(slug)}/mod">${target}<input type="hidden" name="action" value="ban"><button class="btn btn-ghost btn-sm btn-danger" type="submit">Ban</button></form>
-            </span>
+            <span class="mod-role-label">${esc(targetRole || 'member')}</span>
+            <span class="mod-row-actions">${memberActs}${revokeAct}</span>
           </div>`;
         }).join('\n')
       : '<p class="hero-note">no one recognized in this room yet</p>';
@@ -520,7 +534,7 @@ export function modPage({ onion, rooms, room, configured, isMod, error = '', mem
           const vis = member.visible === false ? 'hidden' : member.visible === true ? 'visible' : 'unknown';
           return `<div class="mod-row mod-diag-row">
             <span class="member-handle">${esc(member.handle)}</span>
-            <span class="mod-msg-preview">${esc(member.state || '')} \u00b7 interaction ${esc(member.sinceInteractionSec ?? '?')}s ago \u00b7 poll ${esc(member.sincePollSec ?? '?')}s ago \u00b7 ${vis} \u00b7 ${esc(member.reason || '')}</span>
+            <span class="mod-msg-preview">${esc(member.role || (member.mod ? 'mod' : 'member'))} \u00b7 ${esc(member.state || '')} \u00b7 interaction ${esc(member.sinceInteractionSec ?? '?')}s ago \u00b7 poll ${esc(member.sincePollSec ?? '?')}s ago \u00b7 ${vis} \u00b7 ${esc(member.reason || '')}</span>
           </div>`;
         }).join('\n')
       : '<p class="hero-note">no diagnostics yet</p>';
@@ -535,7 +549,7 @@ export function modPage({ onion, rooms, room, configured, isMod, error = '', mem
     }).join('\n');
 
     section = `${errorHtml}
-    <div class="mod-state-line">You are moderator in <code>#${esc(slug)}</code>. ${modBadgeHtml()}
+    <div class="mod-state-line">You are ${viewerRole === 'admin' ? 'admin' : 'moderator'} in <code>#${esc(slug)}</code>. ${viewerRole === 'admin' ? adminBadgeHtml() : modBadgeHtml()}
       <form method="post" action="/r/${esc(slug)}/mod/logout"><button class="btn btn-ghost btn-sm" type="submit">Leave mod</button></form>
     </div>
     <form class="mod-page-form" method="post" action="/r/${esc(slug)}/mod">
@@ -560,7 +574,7 @@ export function modPage({ onion, rooms, room, configured, isMod, error = '', mem
   <div class="landing-inner mod-page">
     <div class="eyebrow"><span class="eyebrow-dot"></span>moderator</div>
     <h1 class="hero-title">mod<span class="accent">.</span></h1>
-    <p class="lede">Room <code>#${esc(slug)}</code>. ${isMod ? 'Your session has moderator rights here and in every room.' : 'Enter the instance moderator password to moderate. There are no accounts \u2014 the password is the only credential.'}</p>
+    <p class="lede">Room <code>#${esc(slug)}</code>. ${viewerRole ? `Your session has ${viewerRole === 'admin' ? 'admin' : 'moderator'} rights here and in every room.` : 'Enter the instance moderator password to moderate. There are no accounts \u2014 the password is the only credential.'}</p>
     ${section}
     <div class="hero-actions">
       <a class="btn btn-ghost btn-lg" href="/r/${esc(slug)}">Back to the room</a>

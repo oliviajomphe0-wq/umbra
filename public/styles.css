@@ -1142,6 +1142,9 @@ a.space-card:hover {
   flex: none;
 }
 
+/* admin badge (markup/CSS as specified) */
+.badge-admin{display:inline-flex;align-items:center;gap:4px;font:bold 10px monospace;letter-spacing:.08em;text-transform:uppercase;color:#f5c04a;border:1px solid rgba(245,192,74,.45);border-radius:999px;padding:2px 8px;margin-left:6px}
+
 .pill-short,
 .copy-short {
   display: none;
@@ -1327,11 +1330,15 @@ a.space-card:hover {
   color: var(--text);
 }
 
-.member-chip.is-idle {
+.member-chip.is-idle .member-handle,
+.member-chip.is-idle .avatar,
+.member-chip.is-idle .state-tag {
   opacity: 0.78;
 }
 
-.member-chip.is-away {
+.member-chip.is-away .member-handle,
+.member-chip.is-away .avatar,
+.member-chip.is-away .state-tag {
   opacity: 0.5;
 }
 
@@ -1621,6 +1628,16 @@ a.space-card:hover {
 }
 
 .mod-btn.is-on svg {
+  color: #0b0b0f;
+}
+
+.mod-btn.is-admin {
+  background: #f5c04a;
+  border-color: #f5c04a;
+  color: #0b0b0f;
+}
+
+.mod-btn.is-admin svg {
   color: #0b0b0f;
 }
 

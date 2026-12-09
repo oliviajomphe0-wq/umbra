@@ -25,9 +25,13 @@ export HEALTH_PORT=3001
 export HEALTH_HOST=127.0.0.1
 export ONION_HOSTNAME_FILE="$HOSTNAME_FILE"
 
-# Moderator password hash (scrypt). Set it with scripts/set-mod-password.sh;
-# a missing file means MOD login is disabled ("mod not configured").
+# Moderator + admin password hashes (scrypt). Set them with
+# scripts/set-mod-password.sh and scripts/set-admin-password.sh; a missing
+# file disables that login. The clear file lets a local shell user reset the
+# brute-force lockout (scripts/clear-lockout.sh).
 export UMBRA_MOD_PASSWORD_FILE="${UMBRA_MOD_PASSWORD_FILE:-$UMBRA_HOME/mod-password-hash}"
+export UMBRA_ADMIN_PASSWORD_FILE="${UMBRA_ADMIN_PASSWORD_FILE:-$UMBRA_HOME/admin-password-hash}"
+export UMBRA_MOD_CLEAR_FILE="${UMBRA_MOD_CLEAR_FILE:-$UMBRA_HOME/mod-lockout-clear}"
 
 if [ ! -f "$TORRC" ]; then
   echo "error: $TORRC not found." >&2

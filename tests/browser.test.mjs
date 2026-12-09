@@ -578,3 +578,72 @@ test('landing page at 360px: no-JS, no overflow, no session, CTAs work', { skip:
     await srv.stop();
   }
 });
+
+test('ADMIN dialog: admin button state, crown badge, leave (lobby + private)', { skip: engineSkip('chromium') }, async () => {
+  const adminPassword = 'owner-admin-password-123';
+  const srv = await startServer({
+    UMBRA_MOD_PASSWORD_FILE: writeModPasswordFile('browser-mod-password-42'),
+    UMBRA_ADMIN_PASSWORD_FILE: writeModPasswordFile(adminPassword),
+    UMBRA_MOD_DELAY_MS: '25',
+  });
+  const browser = await playwright.chromium.launch();
+  try {
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    await page.goto(`${srv.base}/r/lobby`, { waitUntil: 'domcontentloaded' });
+    await page.waitForFunction(() => document.getElementById('mod-btn')?.textContent.trim() === 'MOD');
+
+    await page.click('#mod-btn');
+    await page.waitForFunction(() => document.getElementById('mod-dialog')?.open === true);
+    await page.fill('#mod-password', adminPassword);
+    await page.click('#mod-unlock');
+    await page.waitForFunction(
+      () => document.getElementById('mod-btn')?.textContent.trim() === 'ADMIN ON' &&
+        document.getElementById('mod-btn')?.classList.contains('is-admin') &&
+        document.getElementById('mod-tools')?.hidden === false,
+      null,
+      { timeout: 10_000 },
+    );
+
+    await page.fill('#input', 'admin words');
+    await page.click('#send');
+    await page.waitForFunction(
+      () => [...document.querySelectorAll('.msg')].some(
+        (el) => el.textContent.includes('admin words') && el.querySelector('.badge-admin'),
+      ),
+      null,
+      { timeout: 10_000 },
+    );
+    const article = await page.evaluate(() => {
+      const el = [...document.querySelectorAll('.msg')].find((n) => n.textContent.includes('admin words'));
+      return { hasAdmin: !!el.querySelector('.badge-admin'), hasMod: !!el.querySelector('.badge-mod'), text: el.textContent };
+    });
+    assert.equal(article.hasAdmin, true, 'admin message carries the ADMIN badge');
+    assert.equal(article.hasMod, false, 'admin does not also carry the MODERATOR badge');
+
+    const slug = 'adminroom123';
+    await fetch(`${srv.base}/api/rooms`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ slug }),
+    });
+    await page.goto(`${srv.base}/r/${slug}`, { waitUntil: 'domcontentloaded' });
+    await page.waitForFunction(
+      () => document.getElementById('mod-btn')?.textContent.trim() === 'ADMIN ON',
+      null,
+      { timeout: 10_000 },
+    );
+
+    await page.click('#mod-btn');
+    await page.waitForFunction(
+      () => document.getElementById('mod-btn')?.textContent.trim() === 'MOD' &&
+        document.getElementById('mod-tools')?.hidden === true &&
+        document.getElementById('mod-badge-slot')?.hidden === true,
+      null,
+      { timeout: 10_000 },
+    );
+  } finally {
+    await browser.close();
+    await srv.stop();
+  }
+});

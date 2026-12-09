@@ -33,6 +33,36 @@ if [ "${#pass1}" -lt 12 ]; then
   exit 1
 fi
 
+# Refuse the current admin password (candidate travels only on stdin).
+other="${UMBRA_ADMIN_PASSWORD_FILE:-$HOME/.umbra/admin-password-hash}"
+if [ -f "$other" ]; then
+  if ! printf '%s' "$pass1" | UMBRA_OTHER_HASH_FILE="$other" node -e '
+let pw = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (d) => { pw += d; });
+process.stdin.on("end", () => {
+  const fs = require("fs"), c = require("crypto");
+  let line = "";
+  try {
+    line = (fs.readFileSync(process.env.UMBRA_OTHER_HASH_FILE, "utf8").split(/\r?\n/).map((s) => s.trim()).find((s) => s && !s.startsWith("#")) || "");
+  } catch { process.exit(0); }
+  const parts = line.split("$");
+  if (parts.length !== 6 || parts[0] !== "scrypt") process.exit(0);
+  const N = Number(parts[1]), r = Number(parts[2]), p = Number(parts[3]);
+  const salt = Buffer.from(parts[4], "base64");
+  const hash = Buffer.from(parts[5], "base64");
+  let derived;
+  try { derived = c.scryptSync(pw, salt, hash.length, { N, r, p, maxmem: 128 * 1024 * 1024 }); }
+  catch { process.exit(0); }
+  process.exit(derived.length === hash.length && c.timingSafeEqual(derived, hash) ? 2 : 0);
+});
+' 2>/dev/null; then
+    unset pass1 pass2
+    echo "Mod password must differ from the admin password." >&2
+    exit 1
+  fi
+fi
+
 # The password reaches node only on stdin (never in argv or the shell history).
 hash_line="$(printf '%s' "$pass1" | node -e '
 let pw = "";
