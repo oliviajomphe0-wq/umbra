@@ -527,6 +527,29 @@ suite adds a delayed-CSS/JS splash test and a 360 px mobile layout check (short 
 
 ---
 
+## Tor Session Runner (load/presence test tool)
+
+`tools/session-runner/` simulates up to five simultaneous lobby visitors against your own
+instance — one Tor client (local SOCKS 127.0.0.1:9050, per-session auth isolation) or
+`--direct` against `http://127.0.0.1:3000`, or `--both`. It mirrors the real client exactly
+(cookie jar, nick, long-poll cursors, throttled `act=1`, `vis` reports, idempotent sends,
+leave beacon), never touches mod/drop/room-creation endpoints, and refuses any target that
+isn't your onion address or loopback. Personas (chatty, lurker, idler, tab-hider, flaky,
+leaver) and scenarios (mixed, join-storm, slow-bleed, reconnect-chaos) stress presence
+transitions; a live 2-second view plus a JSON log (`./runner-logs/`, gitignored) report
+latency percentiles per mode, error counts, presence disagreements, lifecycle mismatches
+against the real thresholds, and message delivery/delay. Termux Tor needs
+`SocksPort 127.0.0.1:9050` + `IsolateSOCKSAuth 1` in `~/.umbra/torrc` (new installs include
+it; the hidden service is unaffected). Details and what it *can't* test (browser UI/CSS)
+are in `tools/session-runner/README.md`.
+
+```bash
+node tools/session-runner/run.mjs --sessions 5 --scenario mixed --duration 10m
+node tools/session-runner/run.mjs --sessions 3 --scenario mixed --duration 60s --direct
+```
+
+---
+
 ## Threat model
 
 This section is deliberately blunt. Umbra reduces some risks a lot and others barely at all;

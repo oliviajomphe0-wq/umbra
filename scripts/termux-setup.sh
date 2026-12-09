@@ -43,7 +43,10 @@ mkdir -p "$HIDDEN_DIR"
 chmod 700 "$UMBRA_HOME" "$HIDDEN_DIR"
 
 cat > "$TORRC" <<EOF
-SocksPort 0
+# Loopback SOCKS for tools/session-runner (per-session auth isolation).
+# Hidden service below is unaffected.
+SocksPort 127.0.0.1:9050
+IsolateSOCKSAuth 1
 ControlPort 0
 RunAsDaemon 0
 DataDirectory $UMBRA_HOME/tor-data
