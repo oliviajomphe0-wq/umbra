@@ -83,14 +83,43 @@ export function parseArgs(argv = process.argv.slice(2)) {
   return opts;
 }
 
+
+// UMBRA_HOME is the data directory itself (default $HOME/.umbra); expand "~"
+// and reject relative values, exactly like the control server.
+export function resolveUmbraHome(env = process.env) {
+  const raw = String(env.UMBRA_HOME || '').trim();
+  if (!raw) return path.join(os.homedir(), '.umbra');
+  let expanded = raw;
+  if (expanded === '~') expanded = os.homedir();
+  else if (expanded.startsWith('~/')) expanded = path.join(os.homedir(), expanded.slice(2));
+  if (!path.isAbsolute(expanded)) {
+    throw new Error(`UMBRA_HOME must be an absolute path or ~/... (got "${raw}")`);
+  }
+  return path.resolve(expanded);
+}
+
+function expandConfiguredPath(value, fallback) {
+  const raw = String(value || '').trim();
+  if (!raw) return fallback;
+  let expanded = raw;
+  if (expanded === '~') expanded = os.homedir();
+  else if (expanded.startsWith('~/')) expanded = path.join(os.homedir(), expanded.slice(2));
+  if (!path.isAbsolute(expanded)) {
+    throw new Error(`configured path must be absolute or ~/... (got "${raw}")`);
+  }
+  return path.resolve(expanded);
+}
+
 export function resolveAllowedOnion() {
   const candidates = [
     process.env.UMBRA_ONION_ADDRESS,
     process.env.ONION_ADDRESS,
   ];
   const files = [
-    process.env.ONION_HOSTNAME_FILE,
-    path.join(os.homedir(), '.umbra', 'tor', 'hostname'),
+    process.env.ONION_HOSTNAME_FILE
+      ? expandConfiguredPath(process.env.ONION_HOSTNAME_FILE, '')
+      : null,
+    path.join(resolveUmbraHome(), 'tor', 'hostname'),
   ];
   for (const candidate of candidates) {
     const text = String(candidate || '').trim();
@@ -141,7 +170,7 @@ function thresholdsFromEnv() {
 }
 
 function torrcHint() {
-  const torrc = path.join(os.homedir(), '.umbra', 'torrc');
+  const torrc = path.join(resolveUmbraHome(), 'torrc');
   try {
     const text = fs.readFileSync(torrc, 'utf8');
     const hasSocks = /^\s*SocksPort\s+127\.0\.0\.1:9050\b/m.test(text);

@@ -32,17 +32,18 @@ function writeHashFile(password, file) {
   fs.writeFileSync(file, `scrypt$16384$8$1$${salt.toString('base64')}$${hash.toString('base64')}\n`, { mode: 0o600 });
 }
 
-async function setupEnv() {
+async function setupEnv({ umbraHomeMode = 'absolute' } = {}) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'umbra-control-'));
   const home = path.join(tmp, 'home');
-  const runDir = path.join(home, '.umbra', 'run');
-  const hiddenDir = path.join(home, '.umbra', 'tor');
+  const dataDir = path.join(home, '.umbra'); // UMBRA_HOME = the data dir itself
+  const runDir = path.join(dataDir, 'run');
+  const hiddenDir = path.join(dataDir, 'tor');
   const binDir = path.join(tmp, 'bin');
   fs.mkdirSync(runDir, { recursive: true });
   fs.mkdirSync(hiddenDir, { recursive: true });
   fs.mkdirSync(binDir, { recursive: true });
 
-  const torrc = path.join(home, '.umbra', 'torrc');
+  const torrc = path.join(dataDir, 'torrc');
   fs.writeFileSync(
     torrc,
     `SocksPort 127.0.0.1:9050\nIsolateSOCKSAuth 1\nHiddenServiceDir ${hiddenDir}\nHiddenServiceVersion 3\nHiddenServicePort 80 127.0.0.1:3000\n`,
@@ -57,7 +58,7 @@ async function setupEnv() {
     { mode: 0o755 },
   );
 
-  const passwordFile = path.join(home, '.umbra', 'dashboard-password-hash');
+  const passwordFile = path.join(dataDir, 'dashboard-password-hash');
   writeHashFile(DASHBOARD_PASSWORD, passwordFile);
 
   const controlPort = await freePort();
@@ -66,7 +67,8 @@ async function setupEnv() {
   const env = {
     ...process.env,
     PATH: `${binDir}:${process.env.PATH}`,
-    UMBRA_HOME: home,
+    UMBRA_HOME: umbraHomeMode === 'tilde' ? '~/.umbra' : umbraHomeMode === 'unset' ? '' : dataDir,
+    HOME: home,
     UMBRA_CONTROL_PORT: String(controlPort),
     UMBRA_APP_PORT: String(appPort),
     UMBRA_APP_HEALTH_PORT: String(healthPort),
@@ -75,7 +77,8 @@ async function setupEnv() {
     UMBRA_MOD_CLEAR_FILE: path.join(home, '.umbra', 'mod-lockout-clear'),
     UMBRA_CONTROL_DELAY_MS: '20',
   };
-  return { tmp, home, runDir, hiddenDir, secretFile, torrc, controlPort, appPort, healthPort, env };
+  if (umbraHomeMode === 'unset') delete env.UMBRA_HOME;
+  return { tmp, home, dataDir, runDir, hiddenDir, secretFile, torrc, controlPort, appPort, healthPort, env };
 }
 
 async function startControl(setup) {
@@ -254,6 +257,120 @@ test('control binds loopback only and enforces Host/Origin/auth/CSRF/backoff', a
     assert.equal(state.status, 200);
     assert.equal(state.data.csrfToken, csrf);
     assert.equal(state.data.server.state, 'stopped');
+    assert.equal(state.data.settings.autoStartUmbra, false, 'auto-start Umbra defaults to OFF');
+  } finally {
+    await control.stop();
+  }
+});
+
+test('UMBRA_HOME unset/absolute/tilde all resolve to the same data dir the scripts write', async () => {
+  for (const umbraHomeMode of ['unset', 'absolute', 'tilde']) {
+    const setup = await setupEnv({ umbraHomeMode });
+    // No path overrides: torrc/password/run files must be derived from
+    // UMBRA_HOME (or $HOME/.umbra) alone — the same places the shell scripts
+    // write them (termux-setup.sh torrc, set-dashboard-password.sh hash).
+    delete setup.env.UMBRA_TORRC;
+    delete setup.env.UMBRA_DASHBOARD_PASSWORD_FILE;
+    delete setup.env.UMBRA_MOD_CLEAR_FILE;
+    delete setup.env.UMBRA_MOD_PASSWORD_FILE;
+    delete setup.env.UMBRA_ADMIN_PASSWORD_FILE;
+    // A stray doubled directory from the old bug: warn, never delete.
+    const stray = path.join(setup.dataDir, '.umbra');
+    fs.mkdirSync(stray, { recursive: true });
+    fs.writeFileSync(path.join(stray, 'keep-me.txt'), 'do not delete\n');
+
+    const control = await startControl(setup);
+    try {
+      const logs = control.getLogs();
+      assert.ok(logs.includes(`UMBRA_HOME: ${setup.dataDir}`), `${umbraHomeMode}: resolved UMBRA_HOME logged`);
+      assert.ok(logs.includes(`torrc: ${setup.torrc}`), `${umbraHomeMode}: resolved torrc logged`);
+      assert.ok(!logs.includes('.umbra/.umbra/torrc'), `${umbraHomeMode}: no doubled .umbra in torrc path`);
+      assert.ok(logs.includes('stray directory'), `${umbraHomeMode}: stray dir warning logged`);
+      assert.ok(fs.existsSync(path.join(stray, 'keep-me.txt')), `${umbraHomeMode}: stray dir left untouched`);
+
+      // Login proves the dashboard password file was found where the setter writes it.
+      const good = await login(control, setup);
+      assert.equal(good.status, 200, `${umbraHomeMode}: dashboard login works`);
+      const cookie = good.headers['set-cookie'][0].split(';')[0];
+      const api = authed(control, setup, cookie, good.data.csrfToken);
+      const fresh = await api.get('/api/state');
+      assert.equal(fresh.data.settings.autoStartUmbra, false, `${umbraHomeMode}: auto-start defaults off`);
+
+      // Start proves the torrc was found (no path override was given).
+      assert.equal((await api.post('/api/server/start')).status, 202);
+      await waitFor(async () => {
+        const st = await api.get('/api/state');
+        return st.data.server.state === 'online';
+      }, 20_000, `${umbraHomeMode}: umbra online`);
+      assert.ok(fs.existsSync(path.join(setup.runDir, 'umbra-app.pid')), `${umbraHomeMode}: pid files in resolved run dir`);
+      assert.equal((await api.post('/api/server/stop')).status, 200);
+    } finally {
+      await control.stop();
+    }
+  }
+});
+
+test('relative UMBRA_HOME is rejected at startup', async () => {
+  const setup = await setupEnv();
+  const child = spawn(process.execPath, [path.join(root, 'tools', 'control', 'server.mjs')], {
+    cwd: root,
+    env: { ...setup.env, UMBRA_HOME: 'relative/path' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let logs = '';
+  child.stdout.on('data', (d) => { logs += d; });
+  child.stderr.on('data', (d) => { logs += d; });
+  const exitCode = await Promise.race([
+    new Promise((r) => child.once('exit', (code) => r(code))),
+    sleep(10_000).then(() => { child.kill('SIGKILL'); return null; }),
+  ]);
+  assert.equal(exitCode, 1);
+  assert.match(logs, /UMBRA_HOME must be an absolute path or ~\//);
+});
+
+test('pre-v2 settings with autoStartUmbra:true migrate to OFF', async () => {
+  const setup = await setupEnv();
+  fs.mkdirSync(setup.runDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(setup.runDir, 'control-settings.json'),
+    JSON.stringify({ autoRestart: true, keepAwake: true, autoStartUmbra: true }),
+  );
+  const control = await startControl(setup);
+  try {
+    const good = await login(control, setup);
+    assert.equal(good.status, 200);
+    const cookie = good.headers['set-cookie'][0].split(';')[0];
+    const api = authed(control, setup, cookie, good.data.csrfToken);
+    const state = await api.get('/api/state');
+    assert.equal(state.data.settings.autoStartUmbra, false, 'legacy autoStartUmbra:true is migrated off');
+  } finally {
+    await control.stop();
+  }
+});
+
+test('failed start explains itself in plain language and the switch can retry', async () => {
+  const setup = await setupEnv();
+  const torrcContent = fs.readFileSync(setup.torrc, 'utf8');
+  fs.unlinkSync(setup.torrc); // Tor not set up yet
+  const control = await startControl(setup);
+  try {
+    const good = await login(control, setup);
+    const cookie = good.headers['set-cookie'][0].split(';')[0];
+    const api = authed(control, setup, cookie, good.data.csrfToken);
+    await api.post('/api/server/start');
+    const failed = await api.get('/api/state');
+    assert.match(failed.data.server.error || '', /Tor is not set up yet/);
+    assert.ok(!/\.onion/.test(failed.data.server.error || ''), 'no raw paths/codes leaked as the reason');
+    assert.notEqual(failed.data.server.state, 'online');
+
+    // Retry path: setup writes the torrc, the same switch now starts cleanly.
+    fs.writeFileSync(setup.torrc, torrcContent);
+    assert.equal((await api.post('/api/server/start')).status, 202);
+    await waitFor(async () => {
+      const st = await api.get('/api/state');
+      return st.data.server.state === 'online';
+    }, 20_000, 'umbra online after retry');
+    assert.equal((await api.post('/api/server/stop')).status, 200);
   } finally {
     await control.stop();
   }
@@ -441,11 +558,16 @@ test('dashboard UI at 360px: login, no overflow, 44px targets', async (t) => {
       powerRowH: document.querySelector('.power-row')?.getBoundingClientRect().height,
       stepperBtnH: document.getElementById('sessions-plus')?.getBoundingClientRect().height,
       startBtnH: document.getElementById('start-test-btn')?.getBoundingClientRect().height,
+      minusText: document.getElementById('sessions-minus')?.textContent,
+      autoStartChecked: document.getElementById('setting-auto-start')?.checked,
     }));
     assert.equal(layout.overflow, false, 'no horizontal overflow at 360px');
     assert.ok(layout.powerRowH >= 44, `power row touch target ${layout.powerRowH}`);
     assert.ok(layout.stepperBtnH >= 44, `stepper touch target ${layout.stepperBtnH}`);
     assert.ok(layout.startBtnH >= 44, `start button touch target ${layout.startBtnH}`);
+    assert.equal(layout.minusText?.codePointAt(0), 0x2212, 'stepper shows a real minus sign (U+2212)');
+    assert.ok(!layout.minusText?.includes('\\u2212'), 'no literal escaped-unicode text');
+    assert.equal(layout.autoStartChecked, false, 'auto-start switch renders OFF by default');
   } finally {
     await browser.close();
     await control.stop();

@@ -206,20 +206,29 @@
     }
 
     const power = $('power-switch');
-    if (power && document.activeElement !== power) {
-      power.checked = server.state === 'online' || server.state === 'starting';
+    if (power) {
+      // Terminal states always re-sync the switch (even while it has focus),
+      // so a failed start drops back to OFF and can be retried immediately.
+      if (
+        document.activeElement !== power ||
+        server.state === 'stopped' ||
+        server.state === 'error' ||
+        (!server.error && server.state === 'online')
+      ) {
+        power.checked = server.state === 'online' || server.state === 'starting';
+      }
+      power.disabled = server.state === 'starting' || server.state === 'stopping';
     }
-    if (power) power.disabled = server.state === 'starting' || server.state === 'stopping';
     $('restart-btn').disabled = !(server.state === 'online' || server.state === 'error');
     $('open-umbra-btn').disabled = !server.onion;
     $('stop-note').hidden = !power?.checked;
     const errEl = $('server-error');
     errEl.hidden = !server.error;
     errEl.textContent = server.error || '';
-    $('onion-address').textContent = server.onion || '\u2014';
+    $('onion-address').textContent = server.onion || '—';
     $('uptime').textContent = fmtUptime(server.uptimeSec);
     const away = Number(server.presentAway) || 0;
-    $('present-count').textContent = `${Number(server.presentHere) || 0} here${away > 0 ? ` \u00b7 +${away} away` : ''}`;
+    $('present-count').textContent = `${Number(server.presentHere) || 0} here${away > 0 ? ` · +${away} away` : ''}`;
 
     const settings = state.settings || {};
     for (const [id, key] of [
@@ -268,9 +277,9 @@
     for (const s of runner.sessions || []) {
       const tr = document.createElement('tr');
       const cells = [
-        `${s.persona || '?'} \u00b7 ${s.nick || s.id || ''}`,
-        s.lastState || '\u2014',
-        s.lastLatencyMs == null ? '\u2014' : `${s.lastLatencyMs} ms`,
+        `${s.persona || '?'} · ${s.nick || s.id || ''}`,
+        s.lastState || '—',
+        s.lastLatencyMs == null ? '—' : `${s.lastLatencyMs} ms`,
         String(s.errors ?? 0),
         String(s.seen ?? 0),
       ];
@@ -302,7 +311,7 @@
       const lines = ['<h3>Summary</h3>'];
       for (const [modeName, m] of Object.entries(sum.latenciesByMode || {})) {
         lines.push(
-          `${modeName}: p50 ${m.p50} ms \u00b7 p95 ${m.p95} ms \u00b7 max ${m.max} ms \u00b7 errors ${m.errors}`,
+          `${modeName}: p50 ${m.p50} ms · p95 ${m.p95} ms · max ${m.max} ms · errors ${m.errors}`,
         );
       }
       const d = sum.messageDelivery || {};
@@ -421,7 +430,7 @@
       data.error === 'too many attempts, try later'
         ? 'too many attempts, try later'
         : data.error === 'dashboard not configured'
-          ? 'dashboard not configured \u2014 run scripts/set-dashboard-password.sh'
+          ? 'dashboard not configured — run scripts/set-dashboard-password.sh'
           : 'wrong password';
   });
 
@@ -462,7 +471,7 @@
 
   $('copy-onion')?.addEventListener('click', async () => {
     const text = $('onion-address').textContent;
-    if (text && text !== '\u2014') await copyText(text);
+    if (text && text !== '—') await copyText(text);
   });
 
   for (const [id, key] of [

@@ -7,8 +7,27 @@
 #   UMBRA_ADMIN_PASSWORD_FILE=/path/to/file bash scripts/set-admin-password.sh
 set -euo pipefail
 
-target="${UMBRA_ADMIN_PASSWORD_FILE:-$HOME/.umbra/admin-password-hash}"
-other="${UMBRA_MOD_PASSWORD_FILE:-$HOME/.umbra/mod-password-hash}"
+resolve_umbra_home() {
+  local raw="${UMBRA_HOME:-}"
+  if [ -z "$raw" ]; then
+    UMBRA_HOME="$HOME/.umbra"
+  elif [ "$raw" = "~" ]; then
+    UMBRA_HOME="$HOME"
+  else
+    case "$raw" in
+      "~/"*) UMBRA_HOME="$HOME/${raw#\~/}" ;;
+      *) UMBRA_HOME="$raw" ;;
+    esac
+  fi
+  case "$UMBRA_HOME" in
+    /*) ;;
+    *) echo "error: UMBRA_HOME must be an absolute path or ~/... (got: $raw)" >&2; exit 1 ;;
+  esac
+  export UMBRA_HOME
+}
+resolve_umbra_home
+target="${UMBRA_ADMIN_PASSWORD_FILE:-$UMBRA_HOME/admin-password-hash}"
+other="${UMBRA_MOD_PASSWORD_FILE:-$UMBRA_HOME/mod-password-hash}"
 dir="$(dirname "$target")"
 
 if ! command -v node >/dev/null 2>&1; then

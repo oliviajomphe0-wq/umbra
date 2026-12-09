@@ -91,14 +91,48 @@ const DROP_RECEIPT_KEEP_MS = 24 * 60 * 60 * 1000;
 // Moderator password login: the password itself is never stored. Only a
 // scrypt hash (per-hash salt) in this file is. Missing/invalid file = MOD
 // login disabled ("mod not configured").
-const MOD_PASSWORD_FILE =
-  process.env.UMBRA_MOD_PASSWORD_FILE || path.join(os.homedir(), '.umbra', 'mod-password-hash');
+// UMBRA_HOME is the data directory itself (default $HOME/.umbra), identical
+// to the scripts, the control server and the runner. "~" is expanded;
+// relative values fail loudly instead of silently pointing elsewhere.
+function expandHomePrefix(raw) {
+  const text = String(raw || '').trim();
+  if (text === '~') return os.homedir();
+  if (text.startsWith('~/')) return path.join(os.homedir(), text.slice(2));
+  return text;
+}
+function resolveUmbraHome() {
+  const raw = String(process.env.UMBRA_HOME || '').trim();
+  if (!raw) return path.join(os.homedir(), '.umbra');
+  const expanded = expandHomePrefix(raw);
+  if (!path.isAbsolute(expanded)) {
+    throw new Error(`UMBRA_HOME must be an absolute path or ~/... (got "${raw}")`);
+  }
+  return path.resolve(expanded);
+}
+function configuredFile(value, fallback) {
+  const raw = String(value || '').trim();
+  if (!raw) return fallback;
+  const expanded = expandHomePrefix(raw);
+  if (!path.isAbsolute(expanded)) {
+    throw new Error(`configured path must be absolute or ~/... (got "${raw}")`);
+  }
+  return path.resolve(expanded);
+}
+const UMBRA_HOME = resolveUmbraHome();
+const MOD_PASSWORD_FILE = configuredFile(
+  process.env.UMBRA_MOD_PASSWORD_FILE,
+  path.join(UMBRA_HOME, 'mod-password-hash'),
+);
 // Owner password: strictly above moderator. Missing file = admin login off.
-const ADMIN_PASSWORD_FILE =
-  process.env.UMBRA_ADMIN_PASSWORD_FILE || path.join(os.homedir(), '.umbra', 'admin-password-hash');
+const ADMIN_PASSWORD_FILE = configuredFile(
+  process.env.UMBRA_ADMIN_PASSWORD_FILE,
+  path.join(UMBRA_HOME, 'admin-password-hash'),
+);
 // Local shell-only lockout reset: touching this file clears the global lockout.
-const MOD_CLEAR_FILE =
-  process.env.UMBRA_MOD_CLEAR_FILE || path.join(path.dirname(MOD_PASSWORD_FILE), 'mod-lockout-clear');
+const MOD_CLEAR_FILE = configuredFile(
+  process.env.UMBRA_MOD_CLEAR_FILE,
+  path.join(path.dirname(MOD_PASSWORD_FILE), 'mod-lockout-clear'),
+);
 const MOD_TTL_MS = envInt('UMBRA_MOD_TTL_MS', 12 * 60 * 60 * 1000);
 const MOD_DELAY_MS = envInt('UMBRA_MOD_DELAY_MS', 1000); // constant delay on every login attempt
 const MOD_MAX_FAILS = envInt('UMBRA_MOD_MAX_FAILS', 5);

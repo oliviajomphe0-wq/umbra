@@ -17,19 +17,78 @@ const CONTROL_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(CONTROL_DIR, '..', '..');
 const PUBLIC_DIR = path.join(CONTROL_DIR, 'public');
 
-const HOME = process.env.UMBRA_HOME || os.homedir();
-const RUN_DIR = path.join(HOME, '.umbra', 'run');
+// UMBRA_HOME means the data directory itself (default $HOME/.umbra) — every
+// path below is derived from the one resolved value. "~" is expanded and
+// relative values are rejected at startup instead of silently doubling.
+function expandHomePrefix(raw) {
+  const text = String(raw || '').trim();
+  if (text === '~') return os.homedir();
+  if (text.startsWith('~/')) return path.join(os.homedir(), text.slice(2));
+  return text;
+}
+
+function resolveUmbraHome() {
+  const raw = String(process.env.UMBRA_HOME || '').trim();
+  if (!raw) return path.join(os.homedir(), '.umbra');
+  const expanded = expandHomePrefix(raw);
+  if (!path.isAbsolute(expanded)) {
+    throw new Error(`UMBRA_HOME must be an absolute path or ~/... (got "${raw}")`);
+  }
+  return path.resolve(expanded);
+}
+
+function resolveConfiguredPath(value, fallback) {
+  const raw = String(value || '').trim();
+  if (!raw) return fallback;
+  const expanded = expandHomePrefix(raw);
+  if (!path.isAbsolute(expanded)) {
+    throw new Error(`configured path must be absolute or ~/... (got "${raw}")`);
+  }
+  return path.resolve(expanded);
+}
+
+let UMBRA_HOME;
+try {
+  UMBRA_HOME = resolveUmbraHome();
+} catch (err) {
+  console.error(`[umbra-control] ${err.message}`);
+  process.exit(1);
+}
+
+const RUN_DIR = path.join(UMBRA_HOME, 'run');
 const PORT = (() => {
   const v = Number(process.env.UMBRA_CONTROL_PORT || 3100);
   return Number.isInteger(v) && v > 0 && v < 65536 ? v : 3100;
 })();
 const APP_PORT = Number(process.env.UMBRA_APP_PORT || 3000) || 3000;
 const APP_HEALTH_PORT = Number(process.env.UMBRA_APP_HEALTH_PORT || 3001) || 3001;
-const TORRC = process.env.UMBRA_TORRC || path.join(HOME, '.umbra', 'torrc');
-const DASHBOARD_PASSWORD_FILE =
-  process.env.UMBRA_DASHBOARD_PASSWORD_FILE || path.join(HOME, '.umbra', 'dashboard-password-hash');
-const MOD_CLEAR_FILE =
-  process.env.UMBRA_MOD_CLEAR_FILE || path.join(path.dirname(DASHBOARD_PASSWORD_FILE), 'mod-lockout-clear');
+let TORRC;
+let DASHBOARD_PASSWORD_FILE;
+let MOD_CLEAR_FILE;
+let MOD_PASSWORD_FILE;
+let ADMIN_PASSWORD_FILE;
+try {
+  TORRC = resolveConfiguredPath(process.env.UMBRA_TORRC, path.join(UMBRA_HOME, 'torrc'));
+  DASHBOARD_PASSWORD_FILE = resolveConfiguredPath(
+    process.env.UMBRA_DASHBOARD_PASSWORD_FILE,
+    path.join(UMBRA_HOME, 'dashboard-password-hash'),
+  );
+  MOD_CLEAR_FILE = resolveConfiguredPath(
+    process.env.UMBRA_MOD_CLEAR_FILE,
+    path.join(UMBRA_HOME, 'mod-lockout-clear'),
+  );
+  MOD_PASSWORD_FILE = resolveConfiguredPath(
+    process.env.UMBRA_MOD_PASSWORD_FILE,
+    path.join(UMBRA_HOME, 'mod-password-hash'),
+  );
+  ADMIN_PASSWORD_FILE = resolveConfiguredPath(
+    process.env.UMBRA_ADMIN_PASSWORD_FILE,
+    path.join(UMBRA_HOME, 'admin-password-hash'),
+  );
+} catch (err) {
+  console.error(`[umbra-control] ${err.message}`);
+  process.exit(1);
+}
 const LOGIN_DELAY_MS = Number(process.env.UMBRA_CONTROL_DELAY_MS || 1000) || 0;
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const COOKIE = 'umbra_ctrl';
@@ -45,10 +104,16 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // settings (persisted in the run dir; never contains secrets)
 // ---------------------------------------------------------------------------
 const SETTINGS_FILE = path.join(RUN_DIR, 'control-settings.json');
-let settings = { autoRestart: true, keepAwake: true, autoStartUmbra: false };
+let settings = { autoRestart: true, keepAwake: true, autoStartUmbra: false, version: 2 };
 try {
   const parsed = JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8'));
   settings = { ...settings, ...parsed };
+  if (parsed.version !== 2) {
+    // Pre-v2 settings files could carry autoStartUmbra:true from the old
+    // default-on bug. The specified default is OFF; migrate once.
+    settings.autoStartUmbra = false;
+    settings.version = 2;
+  }
 } catch {
   /* defaults */
 }
@@ -302,7 +367,11 @@ function parseTorrcHiddenDir() {
     const line = text.split(/\r?\n/).find((l) => /^\s*HiddenServiceDir\s+/.test(l));
     if (!line) return null;
     const raw = line.trim().split(/\s+/)[1];
-    return raw.replace('$HOME', HOME);
+    let dirPath = raw;
+    if (dirPath === '$HOME') dirPath = os.homedir();
+    else if (dirPath.startsWith('$HOME/')) dirPath = path.join(os.homedir(), dirPath.slice('$HOME/'.length));
+    else dirPath = expandHomePrefix(dirPath);
+    return path.isAbsolute(dirPath) ? path.resolve(dirPath) : null;
   } catch {
     return null;
   }
@@ -341,6 +410,16 @@ function spawnLogged(kind, command, args, env) {
     stdio: ['ignore', fd, fd],
   });
   try { fs.closeSync(fd); } catch { /* child owns it now */ }
+  child.on('error', (err) => {
+    if (err && err.code === 'ENOENT') {
+      serverError =
+        kind === 'tor'
+          ? 'Tor was not found on this device. Run the one-time setup in Termux, then try again.'
+          : 'Umbra could not start because a required program is missing. Run the one-time setup, then try again.';
+      starting = false;
+    }
+    onChildExit(kind, child.pid, 1, null);
+  });
   child.on('exit', (code, signal) => onChildExit(kind, child.pid, code, signal));
   return child;
 }
@@ -375,21 +454,24 @@ function onChildExit(kind, pid, code, signal) {
     }
   }
   starting = false;
-  serverError = `${kind === 'app' ? 'Umbra app' : 'Tor'} exited (${signal || code})`;
+  serverError = kind === 'app'
+    ? 'Umbra stopped unexpectedly. Turn it off and on again; if it keeps happening, check the logs below.'
+    : 'Tor stopped unexpectedly. Turn Umbra off and on again; if it keeps happening, check the logs below.';
 }
 
 function spawnApp() {
   if (appPid && pidAlive(appPid)) return;
   const env = {
     ...process.env,
+    UMBRA_HOME,
     HOST: '127.0.0.1',
     PORT: String(APP_PORT),
     HEALTH_PORT: String(APP_HEALTH_PORT),
     HEALTH_HOST: '127.0.0.1',
-    ONION_HOSTNAME_FILE: path.join(parseTorrcHiddenDir() || path.join(HOME, '.umbra', 'tor'), 'hostname'),
-    UMBRA_MOD_PASSWORD_FILE: process.env.UMBRA_MOD_PASSWORD_FILE || path.join(HOME, '.umbra', 'mod-password-hash'),
-    UMBRA_ADMIN_PASSWORD_FILE: process.env.UMBRA_ADMIN_PASSWORD_FILE || path.join(HOME, '.umbra', 'admin-password-hash'),
-    UMBRA_MOD_CLEAR_FILE: process.env.UMBRA_MOD_CLEAR_FILE || MOD_CLEAR_FILE,
+    ONION_HOSTNAME_FILE: path.join(parseTorrcHiddenDir() || path.join(UMBRA_HOME, 'tor'), 'hostname'),
+    UMBRA_MOD_PASSWORD_FILE: MOD_PASSWORD_FILE,
+    UMBRA_ADMIN_PASSWORD_FILE: ADMIN_PASSWORD_FILE,
+    UMBRA_MOD_CLEAR_FILE: resolveConfiguredPath(process.env.UMBRA_MOD_CLEAR_FILE, MOD_CLEAR_FILE),
   };
   appChild = spawnLogged('app', process.execPath, [path.join(REPO_ROOT, 'server', 'index.js')], env);
   appPid = appChild.pid;
@@ -399,7 +481,7 @@ function spawnApp() {
 
 function spawnTor() {
   if (torPid && pidAlive(torPid)) return;
-  torChild = spawnLogged('tor', 'tor', ['-f', TORRC], { ...process.env });
+  torChild = spawnLogged('tor', 'tor', ['-f', TORRC], { ...process.env, UMBRA_HOME });
   torPid = torChild.pid;
   writePidFile(torPidFile(), torPid);
 }
@@ -408,7 +490,7 @@ async function startUmbra() {
   if (starting) return getState();
   if (appPid && torPid && pidAlive(appPid) && pidAlive(torPid)) return getState();
   if (!fs.existsSync(TORRC)) {
-    serverError = `Tor config not found at ${TORRC}`;
+    serverError = 'Umbra could not start because Tor is not set up yet. Run the one-time setup in Termux (bash scripts/termux-setup.sh), then try again.';
     return getState();
   }
   starting = true;
@@ -432,9 +514,9 @@ async function startUmbra() {
   }
   starting = false;
   if (!pidAlive(appPid) || !pidAlive(torPid)) {
-    if (!serverError) serverError = 'Umbra stopped during startup (see logs)';
+    if (!serverError) serverError = 'Umbra stopped while starting. Check the logs below, then try again.';
   } else if (!(await fetchHealth())?.ok) {
-    serverError = 'Timed out waiting for Umbra to come online';
+    serverError = 'Umbra did not come online in time. Check the logs below, then try the switch again.';
   }
   return getState();
 }
@@ -593,7 +675,11 @@ function startRunner(payload) {
   const onionNow = readOnionAddress();
   const child = spawn(process.execPath, args, {
     cwd: REPO_ROOT,
-    env: { ...process.env, ...(onionNow ? { UMBRA_ONION_ADDRESS: onionNow } : {}) },
+    env: {
+      ...process.env,
+      UMBRA_HOME,
+      ...(onionNow ? { UMBRA_ONION_ADDRESS: onionNow } : {}),
+    },
     stdio: ['pipe', 'pipe', 'pipe'],
   });
   runner.child = child;
@@ -954,6 +1040,20 @@ setInterval(() => {
     if (s.expires <= cutoff) authSessions.delete(token);
   }
 }, 60 * 60 * 1000).unref?.();
+
+console.log(`[umbra-control] UMBRA_HOME: ${UMBRA_HOME}`);
+console.log(`[umbra-control] torrc: ${TORRC}`);
+console.log(`[umbra-control] dashboard password hash: ${DASHBOARD_PASSWORD_FILE}`);
+console.log(`[umbra-control] mod password hash: ${MOD_PASSWORD_FILE}`);
+console.log(`[umbra-control] admin password hash: ${ADMIN_PASSWORD_FILE}`);
+console.log(`[umbra-control] run dir: ${RUN_DIR}`);
+console.log(`[umbra-control] settings: ${path.join(RUN_DIR, 'control-settings.json')}`);
+const strayDir = path.join(UMBRA_HOME, '.umbra');
+if (fs.existsSync(strayDir)) {
+  console.error(
+    `[umbra-control] warning: stray directory ${strayDir} exists (UMBRA_HOME may have been set with a doubled suffix). Leaving it untouched.`,
+  );
+}
 
 server.listen(PORT, '127.0.0.1', () => {
   console.log(`[umbra-control] listening on http://127.0.0.1:${PORT}`);
