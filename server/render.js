@@ -592,6 +592,200 @@ export function modPage({ onion, rooms, room, configured, isMod, role = null, er
   });
 }
 
+function dropHeader() {
+  return `<header class="site-header">
+    <nav class="site-nav" aria-label="Primary">
+      <a class="site-logo" href="/" aria-label="Umbra home">${markSvg()}<span>umbra</span></a>
+      <a class="btn btn-ghost site-enter" href="/r/lobby">Enter lobby</a>
+    </nav>
+  </header>`;
+}
+
+function dropFooter() {
+  return `<footer class="site-footer"><div class="site-footer-inner"><p class="site-footer-note">Best experienced in Tor Browser</p></div></footer>`;
+}
+
+function dropWarning(enabled) {
+  return enabled
+    ? '<p class="drop-warn" role="note">NOT end-to-end encrypted: the server can read this note until it is read.</p>'
+    : '';
+}
+
+function dropHead(onion) {
+  void onion;
+  return '<meta name="robots" content="noindex"><script src="/drop.js" defer></script>';
+}
+
+function ttlLabel(seconds) {
+  if (seconds === 3600) return '1 hour';
+  if (seconds === 86400) return '24 hours';
+  if (seconds === 604800) return '7 days';
+  if (seconds % 86400 === 0) return `${seconds / 86400} days`;
+  if (seconds % 3600 === 0) return `${seconds / 3600} hours`;
+  return `${seconds} seconds`;
+}
+
+function ttlOptions(maxTtlSec, selected) {
+  const values = [3600, 86400, 604800].filter((v) => v <= maxTtlSec);
+  if (!values.length) values.push(maxTtlSec);
+  return values
+    .map((v) => `<option value="${v}"${v === selected ? ' selected' : ''}>${ttlLabel(v)}</option>`)
+    .join('');
+}
+
+export function dropCreatePage({ onion, nojsEnabled = false, maxTtlSec = 604800, defaultTtlSec = 86400, error = '' }) {
+  const disabled = nojsEnabled ? '' : ' disabled';
+  const controlsOff = nojsEnabled ? '' : ' disabled';
+  const body = `<div class="front">${dropHeader()}
+  <main class="site-main drop-main">
+    <p class="eyebrow"><span class="eyebrow-dot" aria-hidden="true"></span>Dead drop</p>
+    <h1 class="drop-title">Leave a note that burns once read.</h1>
+    <p class="front-lede">Write it here, send the read link to one person, and it is destroyed the moment they open it. Restarting Umbra wipes every drop.</p>
+    ${dropWarning(nojsEnabled)}
+    <noscript><p class="drop-warn" role="note">${nojsEnabled ? 'JavaScript is off: this form stores the note readable by the server (see the warning above).' : 'Enable JavaScript to create an encrypted dead drop. Without JavaScript, drops are disabled on this instance.'}</p></noscript>
+
+    <form class="drop-form" id="drop-form" method="post" action="/drop">
+      <label class="drop-label" for="drop-text">Note</label>
+      <textarea class="drop-textarea" id="drop-text" name="text" rows="8" maxlength="5000" placeholder="Write the note\u2026" autocomplete="off" spellcheck="false" required${disabled}></textarea>
+      <div class="drop-meta">
+        <span class="charcount" id="drop-count">0 / 5000</span>
+        <label class="drop-ttl-label">Expires after
+          <select class="drop-select" id="drop-ttl" name="ttlSec"${controlsOff}>
+            ${ttlOptions(maxTtlSec, defaultTtlSec)}
+          </select>
+        </label>
+      </div>
+      <p class="mod-error" id="drop-error"${error ? '' : ' hidden'}>${esc(error)}</p>
+      <button class="btn btn-primary btn-hero drop-submit" id="create-drop" type="submit"${disabled}>Create drop</button>
+    </form>
+
+    <section class="drop-result" id="drop-result" hidden aria-live="polite">
+      <h2>Drop created</h2>
+      <p>Send the <strong>read link</strong> to one person. It can be used exactly once. The <strong>receipt link</strong> has no key and only tells you when it was opened \u2014 that is how you notice interception.</p>
+      <label class="drop-link-label">Read link (once only)<span class="drop-link-row"><input class="input mono" id="read-link" type="text" readonly autocomplete="off"><button class="btn btn-ghost btn-sm" type="button" data-copy-target="read-link">Copy</button></span></label>
+      <label class="drop-link-label">Receipt link<span class="drop-link-row"><input class="input mono" id="receipt-link" type="text" readonly autocomplete="off"><button class="btn btn-ghost btn-sm" type="button" data-copy-target="receipt-link">Copy</button></span></label>
+    </section>
+  </main>
+  ${dropFooter()}
+</div>`;
+
+  return layout({
+    title: 'dead drop \u00b7 umbra',
+    onion,
+    rooms: [],
+    body,
+    bodyClass: 'page-front',
+    bare: true,
+    head: dropHead(onion),
+  });
+}
+
+export function dropCreatedPage({ onion, id, receipt, nojsEnabled = false }) {
+  const readLink = `/d/${esc(id)}`;
+  const receiptLink = `/d/${esc(id)}/status/${esc(receipt)}`;
+  const body = `<div class="front">${dropHeader()}
+  <main class="site-main drop-main">
+    <p class="eyebrow"><span class="eyebrow-dot" aria-hidden="true"></span>Dead drop</p>
+    <h1 class="drop-title">Drop created.</h1>
+    ${dropWarning(nojsEnabled)}
+    <p class="front-lede">Send the read link to one person. It can be used exactly once. The receipt link has no key and only tells you when it was opened.</p>
+    <div class="drop-result-static">
+      <label class="drop-link-label">Read link (once only)<span class="drop-link-row"><input class="input mono" type="text" readonly value="http://${esc(onion || '')}${readLink}"></span></label>
+      <label class="drop-link-label">Receipt link<span class="drop-link-row"><input class="input mono" type="text" readonly value="http://${esc(onion || '')}${receiptLink}"></span></label>
+    </div>
+    <p class="front-actions"><a class="btn btn-ghost" href="/drop">Leave another drop</a></p>
+  </main>
+  ${dropFooter()}
+</div>`;
+
+  return layout({
+    title: 'drop created \u00b7 umbra',
+    onion,
+    rooms: [],
+    body,
+    bodyClass: 'page-front',
+    bare: true,
+    head: dropHead(onion),
+  });
+}
+
+export function dropRevealPage({ onion, id, exists = false, nojsEnabled = false, revealedText = null, error = '' }) {
+  const generic = 'This note was already read or has expired';
+  let section;
+  if (revealedText !== null) {
+    section = `<p class="drop-destroyed">This note is now destroyed.</p>
+    <label class="drop-label" for="revealed-text">Note</label>
+    <textarea class="drop-textarea" id="revealed-text" rows="10" readonly>${esc(revealedText)}</textarea>
+    <p class="front-actions"><button class="btn btn-ghost" id="copy-revealed" type="button" data-copy-target="revealed-text">Copy</button></p>
+    <p class="drop-note" id="drop-cleared" hidden>Kept hidden for a minute \u2014 the note was cleared from this page.</p>`;
+  } else if (exists) {
+    section = `<p class="mod-error" id="drop-error"${error ? '' : ' hidden'}>${esc(error)}</p>
+    <form id="reveal-form" method="post" action="/d/${esc(id)}/reveal">
+      <button class="btn btn-primary btn-hero" id="reveal-btn" type="submit">Reveal and destroy</button>
+    </form>
+    <section class="drop-result" id="drop-result" hidden aria-live="polite">
+      <p class="drop-destroyed" id="drop-destroyed">This note is now destroyed.</p>
+      <label class="drop-label" for="revealed-text">Note</label>
+      <textarea class="drop-textarea" id="revealed-text" rows="10" readonly></textarea>
+      <p class="front-actions"><button class="btn btn-ghost" id="copy-revealed" type="button" data-copy-target="revealed-text">Copy</button></p>
+      <p class="drop-note" id="drop-cleared" hidden>Kept hidden for a minute \u2014 the note was cleared from this page.</p>
+    </section>`;
+  } else {
+    section = `<p class="mod-error" id="drop-error">${esc(error && error !== generic ? error : generic)}</p>`;
+  }
+
+  const body = `<div class="front">${dropHeader()}
+  <main class="site-main drop-main">
+    <p class="eyebrow"><span class="eyebrow-dot" aria-hidden="true"></span>Dead drop</p>
+    <h1 class="drop-title">Someone left you a note.</h1>
+    <p class="front-lede">Someone left you a note. It will be destroyed after you read it.</p>
+    ${dropWarning(nojsEnabled)}
+    ${section}
+  </main>
+  ${dropFooter()}
+</div>`;
+
+  return layout({
+    title: 'dead drop \u00b7 umbra',
+    onion,
+    rooms: [],
+    body,
+    bodyClass: 'page-front',
+    bare: true,
+    head: dropHead(onion),
+  });
+}
+
+export function dropStatusPage({ onion, state = 'missing', readAt = null, nojsEnabled = false }) {
+  const generic = 'This note was already read or has expired';
+  let line;
+  if (state === 'unread') line = 'unread';
+  else if (state === 'read') line = `read${readAt ? ` at ${new Date(readAt).toISOString()}` : ''}`;
+  else if (state === 'expired') line = 'expired';
+  else line = generic;
+
+  const body = `<div class="front">${dropHeader()}
+  <main class="site-main drop-main">
+    <p class="eyebrow"><span class="eyebrow-dot" aria-hidden="true"></span>Dead drop receipt</p>
+    <h1 class="drop-title">Receipt</h1>
+    ${dropWarning(nojsEnabled)}
+    <p class="drop-status mono" id="drop-status">${esc(line)}</p>
+    <p class="front-lede">This page never shows the note itself.</p>
+  </main>
+  ${dropFooter()}
+</div>`;
+
+  return layout({
+    title: 'drop receipt \u00b7 umbra',
+    onion,
+    rooms: [],
+    body,
+    bodyClass: 'page-front',
+    bare: true,
+    head: dropHead(onion),
+  });
+}
+
 export function notFoundPage({ onion, rooms }) {
   const body = `<main class="landing">
   <div class="landing-inner">

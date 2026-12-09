@@ -24,4 +24,12 @@ export const SPACES = Object.freeze([
     status: 'live',
     order: 20,
   }),
+  Object.freeze({
+    id: 'dead-drop',
+    title: 'Dead drop',
+    description: 'A note that burns after one read.',
+    href: '/drop',
+    status: 'live',
+    order: 30,
+  }),
 ]);

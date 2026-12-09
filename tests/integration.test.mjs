@@ -1543,3 +1543,288 @@ test('clear-lockout script resets a triggered lockout locally', async () => {
     await srv.stop();
   }
 });
+
+// ---------------------------------------------------------------------------
+// Dead drop: one-read notes
+// ---------------------------------------------------------------------------
+async function createDrop(base, { ct = 'aGVsbG8td29ybGQ', iv = 'AAAAAAAAAAAAAAAA', ttlSec = 86400 } = {}) {
+  const res = await fetch(`${base}/drop`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ ct, iv, ttlSec }),
+  });
+  return { status: res.status, headers: res.headers, data: await res.json().catch(() => ({})) };
+}
+
+async function revealDrop(base, id) {
+  const res = await fetch(`${base}/d/${id}/reveal`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({}),
+  });
+  return { status: res.status, headers: res.headers, data: await res.json().catch(() => ({})) };
+}
+
+function assertNoCookie(headers, label) {
+  const cookies = typeof headers.getSetCookie === 'function' ? headers.getSetCookie() : [];
+  assert.deepEqual(cookies, [], `${label} must not set cookies`);
+}
+
+const GENERIC_DROP_ERROR = 'This note was already read or has expired';
+
+test('dead drop: GET never consumes, reveal burns exactly once, receipt tracks state', async () => {
+  const srv = await startServer({ UMBRA_DROP_DELAY_MS: '20' });
+  try {
+    const createPage = await fetch(`${srv.base}/drop`);
+    assert.equal(createPage.status, 200);
+    assertNoCookie(createPage.headers, 'create page');
+    const createHtml = await createPage.text();
+    assert.match(createHtml, /<meta name="robots" content="noindex">/);
+    assert.ok(createHtml.includes('id="drop-text"') && createHtml.includes('maxlength="5000"'));
+    assert.ok(createHtml.includes('value="3600"') && createHtml.includes('value="86400"') && createHtml.includes('value="604800"'));
+    assert.ok(createHtml.includes('Restarting Umbra wipes'));
+    assert.ok(!createHtml.includes('NOT end-to-end encrypted'), 'no-JS warning absent when the flag is off');
+
+    const created = await createDrop(srv.base);
+    assert.equal(created.status, 201);
+    assertNoCookie(created.headers, 'create');
+    const { id, receipt } = created.data;
+    assert.match(id, /^[A-Za-z0-9_-]{22}$/);
+    assert.match(receipt, /^[A-Za-z0-9_-]{22}$/);
+    assert.notEqual(id, receipt);
+
+    // GET (link previews/prefetch) never consumes or reveals.
+    for (let i = 0; i < 2; i += 1) {
+      const res = await fetch(`${srv.base}/d/${id}`);
+      assert.equal(res.status, 200);
+      assertNoCookie(res.headers, 'reveal page');
+      const html = await res.text();
+      assert.ok(html.includes('Someone left you a note. It will be destroyed after you read it.'));
+      assert.ok(html.includes('Reveal and destroy'));
+      assert.ok(!html.includes('aGVsbG8td29ybGQ'), 'GET page never contains the ciphertext');
+    }
+
+    // Receipt: unread, and never exposes ciphertext.
+    const unread = await fetch(`${srv.base}/d/${id}/status/${receipt}`);
+    assert.equal(unread.status, 200);
+    assertNoCookie(unread.headers, 'status');
+    const unreadHtml = await unread.text();
+    assert.ok(unreadHtml.includes('>unread<'));
+    assert.ok(!unreadHtml.includes('aGVsbG8td29ybGQ'));
+
+    // First reveal wins; second and unknown ids fail identically.
+    const first = await revealDrop(srv.base, id);
+    assert.equal(first.status, 200);
+    assert.equal(first.data.ct, 'aGVsbG8td29ybGQ');
+    assertNoCookie(first.headers, 'reveal');
+    const second = await revealDrop(srv.base, id);
+    assert.equal(second.status, 404);
+    assert.equal(second.data.error, GENERIC_DROP_ERROR);
+    const unknown = await revealDrop(srv.base, 'unknownunknownunknown1');
+    assert.equal(unknown.status, 404);
+    assert.deepEqual(unknown.data, second.data, 'burned and never-existed are indistinguishable');
+
+    // Receipt now shows read + time; a wrong receipt learns nothing.
+    const read = await fetch(`${srv.base}/d/${id}/status/${receipt}`);
+    const readHtml = await read.text();
+    assert.match(readHtml, /read at \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/);
+    assert.ok(!readHtml.includes('aGVsbG8td29ybGQ'));
+    const wrong = await fetch(`${srv.base}/d/${id}/status/${'x'.repeat(22)}`);
+    assert.equal(wrong.status, 404);
+    assert.ok((await wrong.text()).includes(GENERIC_DROP_ERROR));
+
+    // Aggregate diagnostics only (no ids/content anywhere).
+    const health = await srv.health();
+    assert.equal(health.drops.stored, 0);
+    assert.equal(health.drops.burnedLastHour, 1);
+    assert.ok(health.drops.createdLastHour >= 1);
+  } finally {
+    await srv.stop();
+  }
+});
+
+test('dead drop: 20 parallel reveals produce exactly one success', async () => {
+  const srv = await startServer({ UMBRA_DROP_DELAY_MS: '30' });
+  try {
+    const created = await createDrop(srv.base);
+    const results = await Promise.all(
+      Array.from({ length: 20 }, () => revealDrop(srv.base, created.data.id)),
+    );
+    const successes = results.filter((r) => r.status === 200);
+    assert.equal(successes.length, 1, 'exactly one reveal wins the race');
+    assert.ok(results.filter((r) => r.status === 404).every((r) => r.data.error === GENERIC_DROP_ERROR));
+  } finally {
+    await srv.stop();
+  }
+});
+
+test('dead drop: expiry on the fake clock; receipt shows expired', async () => {
+  const srv = await startServer({ UMBRA_TEST_CLOCK: '1', UMBRA_SWEEP_MS: '100', UMBRA_DROP_DELAY_MS: '10' });
+  try {
+    const created = await createDrop(srv.base, { ttlSec: 3600 });
+    const { id, receipt } = created.data;
+    assert.equal((await fetch(`${srv.base}/d/${id}/status/${receipt}`)).status, 200);
+
+    await srv.advanceClock(3601 * 1000);
+    const reveal = await revealDrop(srv.base, id);
+    assert.equal(reveal.status, 404);
+    assert.equal(reveal.data.error, GENERIC_DROP_ERROR);
+
+    const status = await fetch(`${srv.base}/d/${id}/status/${receipt}`);
+    assert.ok((await status.text()).includes('>expired<'));
+    const page = await (await fetch(`${srv.base}/d/${id}`)).text();
+    assert.ok(page.includes(GENERIC_DROP_ERROR));
+    assert.ok(!page.includes('Reveal and destroy'));
+  } finally {
+    await srv.stop();
+  }
+});
+
+test('dead drop: stored cap, create rate limit, reveal-fail limit, size cap', async () => {
+  // Stored cap
+  const capped = await startServer({ UMBRA_DROP_MAX: '2', UMBRA_DROP_DELAY_MS: '0' });
+  try {
+    assert.equal((await createDrop(capped.base)).status, 201);
+    assert.equal((await createDrop(capped.base)).status, 201);
+    const third = await createDrop(capped.base);
+    assert.equal(third.status, 503);
+    assert.equal(third.data.error, 'busy, try later');
+  } finally {
+    await capped.stop();
+  }
+
+  // Global creation rate limit
+  const limited = await startServer({ UMBRA_DROP_CREATES_PER_MIN: '2', UMBRA_DROP_DELAY_MS: '0' });
+  try {
+    assert.equal((await createDrop(limited.base)).status, 201);
+    assert.equal((await createDrop(limited.base)).status, 201);
+    const third = await createDrop(limited.base);
+    assert.equal(third.status, 429);
+    assert.equal(third.data.error, 'busy, try later');
+  } finally {
+    await limited.stop();
+  }
+
+  // Global failed-reveal limit + ciphertext size cap
+  const failing = await startServer({ UMBRA_DROP_REVEAL_FAILS_PER_MIN: '3', UMBRA_DROP_DELAY_MS: '0' });
+  try {
+    for (let i = 0; i < 3; i += 1) {
+      assert.equal((await revealDrop(failing.base, 'missingmissingmissin1')).status, 404);
+    }
+    const fourth = await revealDrop(failing.base, 'missingmissingmissin1');
+    assert.equal(fourth.status, 429);
+    assert.equal(fourth.data.error, 'busy, try later');
+
+    const huge = Buffer.alloc(8193, 65).toString('base64url');
+    const tooBig = await createDrop(failing.base, { ct: huge });
+    assert.equal(tooBig.status, 400);
+  } finally {
+    await failing.stop();
+  }
+});
+
+test('dead drop no-JS path follows UMBRA_DROP_NOJS with the persistent warning', async () => {
+  // Off (default): form posts are refused with an explanation, nothing stored.
+  const off = await startServer({ UMBRA_DROP_DELAY_MS: '0' });
+  try {
+    const res = await fetch(`${off.base}/drop`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ text: 'secret note', ttlSec: '3600' }),
+    });
+    assert.equal(res.status, 403);
+    assert.ok((await res.text()).includes('Enable JavaScript'));
+    assert.equal((await off.health()).drops.stored, 0);
+  } finally {
+    await off.stop();
+  }
+
+  // On: form stores a server-readable note, warning on every page, form reveal burns it.
+  const on = await startServer({ UMBRA_DROP_NOJS: '1', UMBRA_DROP_DELAY_MS: '0' });
+  try {
+    const created = await fetch(`${on.base}/drop`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ text: 'paper note', ttlSec: '3600' }),
+    });
+    assert.equal(created.status, 201);
+    assertNoCookie(created.headers, 'no-JS create');
+    const createdHtml = await created.text();
+    assert.ok(createdHtml.includes('NOT end-to-end encrypted: the server can read this note until it is read'));
+    const id = createdHtml.match(/\/d\/([A-Za-z0-9_-]{22})/)[1];
+    const receipt = createdHtml.match(new RegExp(`/d/${id}/status/([A-Za-z0-9_-]{22})`))[1];
+
+    const page = await (await fetch(`${on.base}/d/${id}`)).text();
+    assert.ok(page.includes('NOT end-to-end encrypted'));
+
+    const revealed = await fetch(`${on.base}/d/${id}/reveal`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({}),
+    });
+    assert.equal(revealed.status, 200);
+    const revealedHtml = await revealed.text();
+    assert.ok(revealedHtml.includes('paper note'));
+    assert.ok(revealedHtml.includes('This note is now destroyed'));
+    assert.ok(revealedHtml.includes('NOT end-to-end encrypted'));
+
+    const again = await fetch(`${on.base}/d/${id}/reveal`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({}),
+    });
+    assert.equal(again.status, 404);
+    assert.ok((await again.text()).includes(GENERIC_DROP_ERROR));
+    assert.ok((await (await fetch(`${on.base}/d/${id}/status/${receipt}`)).text()).includes('read at'));
+  } finally {
+    await on.stop();
+  }
+});
+
+test('dead drop: the key fragment never reaches the server (recording proxy)', async () => {
+  const srv = await startServer({ UMBRA_DROP_DELAY_MS: '0' });
+  const sockets = new Set();
+  let proxy;
+  try {
+    const created = await createDrop(srv.base);
+    const seen = [];
+    proxy = netServer((client) => {
+      sockets.add(client);
+      client.on('close', () => sockets.delete(client));
+      const upstream = netConnect(srv.mainPort, '127.0.0.1');
+      sockets.add(upstream);
+      upstream.on('close', () => sockets.delete(upstream));
+      client.on('data', (chunk) => seen.push(chunk));
+      client.on('error', () => upstream.destroy());
+      upstream.on('error', () => client.destroy());
+      client.pipe(upstream);
+      upstream.pipe(client);
+    });
+    await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+    const proxyPort = proxy.address().port;
+
+    const secret = `DROPSECRET${randomBytes(16).toString('base64url')}`;
+    const res = await fetch(`http://127.0.0.1:${proxyPort}/d/${created.data.id}#k=${secret}`);
+    const body = await res.text();
+    assert.equal(res.status, 200);
+    const bytes = Buffer.concat(seen).toString('utf8');
+    assert.ok(bytes.includes(`/d/${created.data.id}`), 'request line reached the proxy');
+    assert.ok(!bytes.includes(secret), 'key fragment reached the server');
+    assert.ok(!bytes.includes('#k='), 'fragment reached the server');
+    assert.ok(!body.includes(secret), 'server echoed the key fragment');
+
+    // Static guards: no disk writes for drops, client decrypts locally.
+    const serverSrc = await readFile(path.join(root, 'server', 'index.js'), 'utf8');
+    assert.ok(!/writeFile|createWriteStream|appendFile/.test(serverSrc), 'drops are never written to disk');
+    const dropJs = await readFile(path.join(root, 'public', 'drop.js'), 'utf8');
+    assert.ok(dropJs.includes('location.hash'), 'key is read from the fragment client-side');
+    assert.ok(!dropJs.includes('localStorage'), 'key/plaintext are not persisted');
+
+    // The note is still unread after the proxied GET with a fragment.
+    assert.equal((await revealDrop(srv.base, created.data.id)).status, 200);
+  } finally {
+    for (const socket of sockets) socket.destroy();
+    if (proxy) await new Promise((r) => proxy.close(r));
+    await srv.stop();
+  }
+});

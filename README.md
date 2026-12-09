@@ -192,11 +192,46 @@ entry has `id`, `title`, `description`, `href`, `status` (`live` or `soon`) and 
 Live entries render as clickable cards (a `method: "post"` entry renders a create form
 instead, as Private rooms does); `soon` entries render as dashed, non-clickable cards.
 Adding a future space means adding one object to that array — no template or route changes
-unless the space itself needs a new route. By default only the live Lobby and Private rooms
-cards are rendered; there are no placeholder cards.
+unless the space itself needs a new route. By default only the live Lobby, Private rooms
+and Dead drop cards are rendered; there are no placeholder cards.
 
 Fonts are self-hosted Latin subsets (Inter and JetBrains Mono under `public/fonts/`) — the
 landing page makes zero external requests and needs no JavaScript at all.
+
+### Dead drop (one-read notes)
+
+`/drop` leaves a note that can be read **exactly once**. The browser generates a 256-bit key,
+encrypts the note with AES-GCM (random IV), and posts only ciphertext + IV. The key stays in
+the read link's fragment (`/d/<id>#k=…`); the server never sees it. Creating returns two
+links: the **read link** (with key, single use) and a **receipt link** (no key, separate
+128-bit secret; only its hash is stored) that later shows unread / read-with-time / expired.
+
+The guarantee and its limits, precisely:
+
+- `GET /d/<id>` only ever shows a neutral “Someone left you a note…” page with a button. It
+  never consumes or reveals anything, so link previews, bots and prefetchers cannot burn a note.
+- `POST /d/<id>/reveal` atomically returns the ciphertext and deletes it in one step; exactly
+  one of any number of simultaneous reveals succeeds. Burned, expired and never-existed ids
+  return the identical “This note was already read or has expired” response, so ids cannot be
+  probed. Receipts are compared with `timingSafeEqual` against a stored hash.
+- The server deletes the ciphertext on first reveal (or at expiry) and never writes drops to
+  disk; a restart wipes everything. But the operator can always snapshot memory/ciphertext
+  *before* the burn — one-read is a server-behaviour guarantee, not protection from a
+  malicious operator. Likewise, **a leaked read link lets whoever opens it first read the
+  note**; the receipt link is how you notice that (it flips to “read” with a timestamp).
+- Limits: 5,000 characters, 8 KB ciphertext, expiry selectable up to 7 days
+  (`UMBRA_DROP_MAX_TTL_S`, default chosen 24 h), 500 stored drops by default
+  (`UMBRA_DROP_MAX`), global per-minute creation and failed-reveal caps with a small constant
+  reveal delay (`UMBRA_DROP_CREATES_PER_MIN`, `UMBRA_DROP_REVEAL_FAILS_PER_MIN`,
+  `UMBRA_DROP_DELAY_MS`; over-cap answers are a plain “busy, try later”). A sweeper deletes
+  expired drops every minute. Moderators and admins cannot read notes (ciphertext only);
+  diagnostics expose only aggregate counts (stored / created / burned in the last hour) via
+  the loopback health payload — never ids or content.
+- No-JS is **off by default**. With `UMBRA_DROP_NOJS=1`, the no-JS form stores a
+  server-readable note and every drop page carries a persistent “NOT end-to-end encrypted:
+  the server can read this note until it is read” warning. With the flag off, no-JS visitors
+  are told to enable JavaScript and nothing is stored in plaintext. If `crypto.subtle` is
+  unavailable, creation fails with a clear message and sends nothing.
 
 ### Moderation and admin (password login, no accounts)
 
@@ -319,6 +354,7 @@ never in a URL.
 | Moderation without accounts | Two instance passwords (MOD ≥12 chars, ADMIN owner-only ≥16 chars), each a scrypt hash file (`UMBRA_MOD_PASSWORD_FILE` / `UMBRA_ADMIN_PASSWORD_FILE`). `POST /mod/login` checks both hashes on every attempt (admin first), pads to a constant ~1 s, and returns only the role. Shared global lockout: 5 fails/10 min, exponential backoff to 1 h, clearable only from a local shell (`scripts/clear-lockout.sh`). A session holds exactly one role for 12 h; Leave, expiry, restart, or changing that role's password revokes it. Admins alone may act on/revoke moderators and admins. Badges are server-stamped; `moderator`/`admin`/`owner`/`root`/`system` look-alikes are reserved handles |
 | Presence without connections | Five timestamp-derived states per session token: joined < 30 s, active = interacted < 2 min + visible, idle = polling but quiet 2 min+, away = hidden or no poll for 60 s+, gone after 10 min. Header: “N here” (joined+active+idle) plus “+M away”. Explicit `sendBeacon` leave on pagehide (20 s resume grace) so the counter drops when people actually leave; quick resumes announce nothing |
 | Stateless transport | HTTP long-polling only (`UMBRA_POLL_MS`, 25 s hold): a dropped or failed request changes nothing; clients retry with jittered backoff; message ids are monotonic per room so nothing is lost or duplicated |
+| Dead-drop hygiene | One-read notes are memory-only ciphertext (8 KB cap, ≤7 days, 500 stored), revealed by an atomic POST that destroys them; GET/preview requests burn nothing. Receipts are separate 128-bit secrets stored only as hashes and compared with `timingSafeEqual`; reveal failures share one generic response and a global per-minute cap with a constant delay. No cookies/sessions are created by any drop route; aggregate counts only in the loopback health payload |
 
 ---
 
@@ -331,6 +367,11 @@ never in a URL.
 | `GET` | `/r/:slug` | room page (JS client; server-rendered no-JS fallback) |
 | `GET` | `/r/:slug/poll` | **long-poll** transport: `since=<message id>&v=<state version>&sid=<session>`; holds up to 25 s, returns on change |
 | `POST` | `/r/:slug/send` | send a message (`{ cid, m }` JSON, or form fields for no-JS); idempotent per `cid` |
+| `GET` | `/drop` | dead-drop create page (no-JS explanation when `UMBRA_DROP_NOJS` is off) |
+| `POST` | `/drop` | store a ciphertext note; returns `{ id, receipt }` (receipt shown once) |
+| `GET` | `/d/:id` | neutral reveal page — a GET never consumes or reveals the note |
+| `POST` | `/d/:id/reveal` | atomically returns ciphertext and destroys it; identical generic error otherwise |
+| `GET` | `/d/:id/status/:receipt` | creator receipt: unread / read (with time) / expired — never the note |
 | `POST` | `/r/:slug/nick` | change the lobby nickname of *this* session |
 | `GET` | `/mod?room=<slug>` | no-JS moderator page (password form + control forms) |
 | `POST` | `/mod/login` | password login (body only; also `/r/:slug/mod/login`); checks admin then mod hash every attempt, constant ~1 s delay, shared lockout; returns `{ role }` |
@@ -574,6 +615,13 @@ knowing which is which matters more than the marketing version.
   a free nickname, and uniqueness only holds among currently-present users, so a nickname
   proves nothing about who someone is (the server-stamped MODERATOR badge, backed by a
   verified password login, remains the only verified mark).
+- **Dead-drop limits.** A read link is a bearer secret: whoever opens it first reads the
+  note, and the receipt flipping to “read” is your only interception signal. The one-read
+  guarantee binds an honest server — it deletes ciphertext on first reveal — but a malicious
+  or compromised operator can copy ciphertext (or plaintext, in the opt-in no-JS mode) before
+  the burn, and memory dumps defeat it entirely. Treat a drop as “one honest read”, not as
+  proof of secrecy against the operator; for that, private rooms have the same limit stronger
+  (ciphertext only) but no burn guarantee.
 - **Room enumeration.** Room pages list live room slugs in the sidebar to any visitor
   (the landing page itself lists only the fixed Lobby/Private-rooms spaces). Slugs are
   12 random characters, so they are not trivially guessable, but "knowing the address" should

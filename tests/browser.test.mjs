@@ -68,6 +68,7 @@ async function startServer(extraEnv = {}) {
 
   return {
     mainPort,
+    healthPort,
     base: `http://127.0.0.1:${mainPort}`,
     async stop() {
       if (child.exitCode !== null) return;
@@ -557,8 +558,8 @@ test('landing page at 360px: no-JS, no overflow, no session, CTAs work', { skip:
     assert.ok(layout.headerEnterHeight >= 44, 'header Enter lobby is a 44px target');
     assert.ok(layout.heroEnterHeight >= 44, 'hero Enter the lobby is a 44px target');
     assert.ok(layout.createHeight >= 44, 'Create private room is a 44px target');
-    assert.equal(layout.cards, 2, 'default config renders the two live spaces');
-    assert.equal(layout.liveCards, 2);
+    assert.equal(layout.cards, 3, 'default config renders the three live spaces');
+    assert.equal(layout.liveCards, 3);
 
     // Zero cross-origin requests, no polling, and no cookies from just visiting.
     const origin = new URL(srv.base).origin;
@@ -642,6 +643,89 @@ test('ADMIN dialog: admin button state, crown badge, leave (lobby + private)', {
       null,
       { timeout: 10_000 },
     );
+  } finally {
+    await browser.close();
+    await srv.stop();
+  }
+});
+
+test('dead drop full flow in Chromium at 360px: create, reveal once, burned, receipt', { skip: engineSkip('chromium') }, async () => {
+  const srv = await startServer({ UMBRA_DROP_DELAY_MS: '20' });
+  const browser = await playwright.chromium.launch();
+  try {
+    const context = await browser.newContext({ viewport: { width: 360, height: 640 } });
+    const page = await context.newPage();
+    const note = `burn-after-reading ${randomBytes(4).toString('hex')}`;
+
+    await page.goto(`${srv.base}/drop`, { waitUntil: 'domcontentloaded' });
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1), true, 'create page fits 360px');
+    await page.fill('#drop-text', note);
+    assert.match(await page.textContent('#drop-count'), /^0 \/ 5000$|^\d+ \/ 5000$/);
+    await page.click('#create-drop');
+    await page.waitForFunction(() => document.getElementById('drop-result')?.hidden === false, null, { timeout: 10_000 });
+
+    const readLink = await page.inputValue('#read-link');
+    const receiptLink = await page.inputValue('#receipt-link');
+    assert.match(readLink, /\/d\/[A-Za-z0-9_-]{22}#k=[A-Za-z0-9_-]{43}$/);
+    assert.match(receiptLink, /\/d\/[A-Za-z0-9_-]{22}\/status\/[A-Za-z0-9_-]{22}$/);
+    assert.ok(!receiptLink.includes('#k='), 'receipt link carries no key');
+
+    // Receiver: neutral page first; reloading (preview/prefetch) must not burn it.
+    const receiver = await context.newPage();
+    await receiver.goto(readLink, { waitUntil: 'domcontentloaded' });
+    assert.match(await receiver.textContent('body'), /Someone left you a note\. It will be destroyed after you read it\./);
+    assert.ok(!(await receiver.textContent('body')).includes(note), 'note is not visible before reveal');
+    await receiver.reload({ waitUntil: 'domcontentloaded' });
+    assert.ok(await receiver.isVisible('#reveal-btn'), 'reload did not consume the drop');
+
+    await receiver.click('#reveal-btn');
+    await receiver.waitForFunction(
+      () => document.getElementById('revealed-text')?.value?.length > 0,
+      null,
+      { timeout: 10_000 },
+    );
+    assert.equal(await receiver.inputValue('#revealed-text'), note);
+    assert.match(await receiver.textContent('body'), /This note is now destroyed\./);
+
+    // The same read link is now burned for everyone.
+    const late = await context.newPage();
+    await late.goto(readLink, { waitUntil: 'domcontentloaded' });
+    assert.match(await late.textContent('body'), /This note was already read or has expired/);
+    assert.equal(await late.locator('#reveal-btn').count(), 0);
+
+    // Receipt reports read + time, and never the note.
+    await late.goto(receiptLink, { waitUntil: 'domcontentloaded' });
+    const receiptText = await late.textContent('#drop-status');
+    assert.match(receiptText, /read at \d{4}-\d{2}-\d{2}T/);
+    assert.ok(!receiptText.includes(note));
+  } finally {
+    await browser.close();
+    await srv.stop();
+  }
+});
+
+test('dead drop create without WebCrypto fails clearly and sends nothing', { skip: engineSkip('chromium') }, async () => {
+  const srv = await startServer({ UMBRA_DROP_DELAY_MS: '0' });
+  const browser = await playwright.chromium.launch();
+  try {
+    const context = await browser.newContext();
+    await context.addInitScript(HOSTILE_ENV);
+    const page = await context.newPage();
+    let posts = 0;
+    page.on('request', (req) => {
+      if (req.method() === 'POST' && req.url().endsWith('/drop')) posts += 1;
+    });
+    await page.goto(`${srv.base}/drop`, { waitUntil: 'domcontentloaded' });
+    await page.fill('#drop-text', 'must never be sent');
+    await page.click('#create-drop');
+    await page.waitForFunction(
+      () => /WebCrypto is unavailable/.test(document.getElementById('drop-error')?.textContent || ''),
+      null,
+      { timeout: 10_000 },
+    );
+    assert.equal(posts, 0, 'no plaintext fallback request was made');
+    const health = await (await fetch(`http://127.0.0.1:${srv.healthPort}/health`)).json();
+    assert.equal(health.drops.stored, 0);
   } finally {
     await browser.close();
     await srv.stop();

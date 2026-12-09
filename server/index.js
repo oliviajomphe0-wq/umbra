@@ -1,7 +1,7 @@
 import Fastify from 'fastify';
 import fastifyStatic from '@fastify/static';
 import formbody from '@fastify/formbody';
-import { randomBytes, randomInt, scrypt, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, randomInt, scrypt, timingSafeEqual } from 'node:crypto';
 import { readFileSync, statSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
@@ -10,7 +10,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
-import { landingPage, roomPage, notFoundPage, errorPage, modPage } from './render.js';
+import { landingPage, roomPage, notFoundPage, errorPage, modPage, dropCreatePage, dropRevealPage, dropStatusPage, dropCreatedPage } from './render.js';
 import { SPACES } from './spaces.js';
 import { uniqueHandle, COLORS, isReservedHandle, NICK_RE, isValidNick } from './words.js';
 
@@ -78,6 +78,16 @@ const SID_RE = /^[A-Za-z0-9_-]{8,64}$/;     // session token
 const CID_RE = /^[A-Za-z0-9_-]{8,64}$/;     // client-generated message id
 const MAX_NOTICE_CHARS = 500;
 const COOKIE_NAME = 'umbra_sid';
+// Dead drop: one-read notes. Memory only; restart wipes everything.
+const DROP_NOJS = process.env.UMBRA_DROP_NOJS === '1';
+const DROP_MAX_STORED = envInt('UMBRA_DROP_MAX', 500);
+const DROP_MAX_TTL_S = envInt('UMBRA_DROP_MAX_TTL_S', 7 * 24 * 60 * 60);
+const DROP_DEFAULT_TTL_S = Math.min(24 * 60 * 60, DROP_MAX_TTL_S);
+const DROP_CREATES_PER_MIN = envInt('UMBRA_DROP_CREATES_PER_MIN', 60);
+const DROP_REVEAL_FAILS_PER_MIN = envInt('UMBRA_DROP_REVEAL_FAILS_PER_MIN', 30);
+const DROP_REVEAL_DELAY_MS = envInt('UMBRA_DROP_DELAY_MS', 250);
+const DROP_CT_MAX_BYTES = 8 * 1024;
+const DROP_RECEIPT_KEEP_MS = 24 * 60 * 60 * 1000;
 // Moderator password login: the password itself is never stored. Only a
 // scrypt hash (per-hash salt) in this file is. Missing/invalid file = MOD
 // login disabled ("mod not configured").
@@ -112,6 +122,14 @@ function now() {
 /** @type {Map<string, Room>} */
 const rooms = new Map();
 const startedAt = now();
+// Dead drops: id -> record. Ciphertext/plaintext is deleted on first reveal
+// or expiry; a small metadata tombstone (receipt hash + times) is kept so
+// the creator's receipt can still report read/expired. Restart wipes all.
+const drops = new Map();
+const dropCreateTimes = []; // real timestamps, for the global create limit
+const dropFailTimes = [];   // real timestamps, for the global failed-reveal limit
+const dropCreatedEvents = []; // real timestamps, last-hour diagnostics
+const dropBurnedEvents = [];  // real timestamps, last-hour diagnostics
 
 function createRoom(slug, kind = 'private') {
   const room = {
@@ -162,6 +180,59 @@ function privateRoomCount() {
 function lobbyRandomNick(room) {
   const taken = new Set([...room.handles, ...room.posters.keys()]);
   return uniqueHandle(taken);
+}
+
+function dropReceiptHash(receipt) {
+  return createHash('sha256').update(String(receipt), 'utf8').digest('hex');
+}
+
+function receiptMatches(record, receipt) {
+  if (!record || typeof receipt !== 'string' || !receipt) return false;
+  const given = Buffer.from(dropReceiptHash(receipt), 'hex');
+  const stored = Buffer.from(record.receiptHash, 'hex');
+  return given.length === stored.length && timingSafeEqual(given, stored);
+}
+
+function pruneRealWindow(list, windowMs) {
+  const cutoff = Date.now() - windowMs;
+  while (list.length && list[0] < cutoff) list.shift();
+}
+
+function activeDropCount() {
+  let n = 0;
+  for (const record of drops.values()) {
+    if (record.state === 'active') n += 1;
+  }
+  return n;
+}
+
+function expireDropRecord(record, t = now()) {
+  if (record.state === 'active' && t >= record.expiresAt) {
+    record.ct = null;
+    record.iv = null;
+    record.text = null;
+    record.state = 'expired';
+  }
+}
+
+function sweepDrops(t = now()) {
+  for (const [id, record] of drops) {
+    expireDropRecord(record, t);
+    const keepUntil = Math.max(record.readAt || 0, record.expiresAt) + DROP_RECEIPT_KEEP_MS;
+    if (t > keepUntil) drops.delete(id);
+  }
+  pruneRealWindow(dropCreatedEvents, 60 * 60 * 1000);
+  pruneRealWindow(dropBurnedEvents, 60 * 60 * 1000);
+}
+
+function dropCounts() {
+  pruneRealWindow(dropCreatedEvents, 60 * 60 * 1000);
+  pruneRealWindow(dropBurnedEvents, 60 * 60 * 1000);
+  return {
+    stored: activeDropCount(),
+    createdLastHour: dropCreatedEvents.length,
+    burnedLastHour: dropBurnedEvents.length,
+  };
 }
 
 function randomSlug() {
@@ -459,7 +530,12 @@ function presenceState(lastSeen, t = now()) {
 function isAbandoned(session, t = now()) {
   if (session.leftAt != null) return false;
   const interactAge = t - (session.lastActiveAt ?? session.joinedAt ?? session.lastSeen);
-  const awayLike = session.visible === false || t - session.lastSeen >= AWAY_SILENCE_MS;
+  // Explicitly hidden (vis=0) + no interaction: polling must not keep it alive.
+  // A visibly-present tab goes idle but is never abandoned; unknown
+  // visibility falls back to silence-based away.
+  const awayLike =
+    session.visible === false ||
+    (session.visible == null && t - session.lastSeen >= AWAY_SILENCE_MS);
   return awayLike && interactAge >= ABANDON_MS;
 }
 
@@ -1666,6 +1742,242 @@ function destroyRoom(room) {
 }
 
 // ---------------------------------------------------------------------------
+// Dead drop: one-read notes. GET never consumes; POST /reveal atomically
+// returns the payload and destroys it. No cookies, sessions or presence.
+// ---------------------------------------------------------------------------
+function dropTtlSec(body) {
+  const raw = body?.ttlSec ?? body?.ttl;
+  if (raw === undefined || raw === '') return DROP_DEFAULT_TTL_S;
+  const value = Number.parseInt(String(raw), 10);
+  if (!Number.isInteger(value) || value <= 0 || value > DROP_MAX_TTL_S) return null;
+  return value;
+}
+
+function dropIsBusyJson(reply, status = 429) {
+  return reply.code(status).send({ ok: false, error: 'busy, try later' });
+}
+
+async function padRevealDelay(startedReal) {
+  const wait = DROP_REVEAL_DELAY_MS - (Date.now() - startedReal);
+  if (wait > 0) await sleepReal(wait);
+}
+
+app.get('/drop', async (_req, reply) => {
+  reply.type('text/html; charset=utf-8');
+  return dropCreatePage({
+    onion,
+    nojsEnabled: DROP_NOJS,
+    maxTtlSec: DROP_MAX_TTL_S,
+    defaultTtlSec: DROP_DEFAULT_TTL_S,
+    error: '',
+  });
+});
+
+async function handleCreateDrop(req, reply) {
+  const wantsHtml = wantsHtmlRequest(req);
+  const ttlSec = dropTtlSec(req.body);
+  const fail = (status, error) => {
+    if (wantsHtml) {
+      reply.code(status).type('text/html; charset=utf-8');
+      return dropCreatePage({
+        onion,
+        nojsEnabled: DROP_NOJS,
+        maxTtlSec: DROP_MAX_TTL_S,
+        defaultTtlSec: DROP_DEFAULT_TTL_S,
+        error,
+      });
+    }
+    return reply.code(status).send({ ok: false, error });
+  };
+
+  if (ttlSec === null) return fail(400, 'invalid expiry');
+
+  pruneRealWindow(dropCreateTimes, 60 * 1000);
+  if (dropCreateTimes.length >= DROP_CREATES_PER_MIN) {
+    return wantsHtml ? fail(429, 'busy, try later') : dropIsBusyJson(reply, 429);
+  }
+  sweepDrops();
+  if (activeDropCount() >= DROP_MAX_STORED) {
+    return wantsHtml ? fail(503, 'busy, try later') : dropIsBusyJson(reply, 503);
+  }
+
+  const id = randomBytes(16).toString('base64url');
+  const receipt = randomBytes(16).toString('base64url');
+  const t = now();
+  const record = {
+    id,
+    kind: 'enc',
+    ct: null,
+    iv: null,
+    text: null,
+    receiptHash: dropReceiptHash(receipt),
+    createdAt: t,
+    expiresAt: t + ttlSec * 1000,
+    readAt: null,
+    state: 'active',
+  };
+
+  if (wantsHtml) {
+    if (!DROP_NOJS) {
+      return fail(403, 'Enable JavaScript to create an encrypted drop.');
+    }
+    const text = typeof req.body?.text === 'string' ? req.body.text.replace(/\u0000/g, '') : '';
+    if (!text || text.length > 5000) {
+      return fail(400, 'note must be 1-5000 characters');
+    }
+    record.kind = 'plain';
+    record.text = text;
+  } else {
+    const ct = typeof req.body?.ct === 'string' ? req.body.ct : '';
+    const iv = typeof req.body?.iv === 'string' ? req.body.iv : '';
+    let ctBytes;
+    let ivBytes;
+    try {
+      ctBytes = Buffer.from(ct, 'base64url');
+      ivBytes = Buffer.from(iv, 'base64url');
+    } catch {
+      return fail(400, 'invalid ciphertext');
+    }
+    if (!/^[A-Za-z0-9_-]+$/.test(ct) || ctBytes.length < 1 || ctBytes.length > DROP_CT_MAX_BYTES || ivBytes.length !== 12) {
+      return fail(400, 'invalid ciphertext');
+    }
+    record.ct = ct;
+    record.iv = iv;
+  }
+
+  drops.set(id, record);
+  const realNow = Date.now();
+  dropCreateTimes.push(realNow);
+  dropCreatedEvents.push(realNow);
+
+  if (wantsHtml) {
+    reply.code(201).type('text/html; charset=utf-8');
+    return dropCreatedPage({ onion, id, receipt, nojsEnabled: DROP_NOJS });
+  }
+  return reply.code(201).send({ ok: true, id, receipt });
+}
+
+app.post('/drop', handleCreateDrop);
+
+app.get('/d/:id', async (req, reply) => {
+  const record = drops.get(req.params.id);
+  if (record) expireDropRecord(record);
+  reply.type('text/html; charset=utf-8');
+  return dropRevealPage({
+    onion,
+    id: req.params.id,
+    exists: !!record && record.state === 'active',
+    nojsEnabled: DROP_NOJS,
+    revealedText: null,
+    error: '',
+  });
+});
+
+async function handleRevealDrop(req, reply) {
+  const startedReal = Date.now();
+  const wantsHtml = wantsHtmlRequest(req);
+  const record = drops.get(req.params.id);
+  if (record) expireDropRecord(record);
+
+  const genericFail = async (status, error) => {
+    await padRevealDelay(startedReal);
+    if (wantsHtml) {
+      reply.code(status).type('text/html; charset=utf-8');
+      return dropRevealPage({
+        onion,
+        id: req.params.id,
+        exists: false,
+        nojsEnabled: DROP_NOJS,
+        revealedText: null,
+        error,
+      });
+    }
+    return reply.code(status).send({ ok: false, error });
+  };
+
+  pruneRealWindow(dropFailTimes, 60 * 1000);
+  if (dropFailTimes.length >= DROP_REVEAL_FAILS_PER_MIN) {
+    return genericFail(429, 'busy, try later');
+  }
+
+  if (!record || record.state !== 'active') {
+    dropFailTimes.push(Date.now());
+    return genericFail(404, 'This note was already read or has expired');
+  }
+
+  if (wantsHtml && record.kind === 'enc') {
+    // A no-JS form cannot decrypt; do not burn the note on it.
+    await padRevealDelay(startedReal);
+    reply.type('text/html; charset=utf-8');
+    return dropRevealPage({
+      onion,
+      id: req.params.id,
+      exists: true,
+      nojsEnabled: DROP_NOJS,
+      revealedText: null,
+      error: 'Enable JavaScript to read this encrypted note.',
+    });
+  }
+
+  if (wantsHtml && record.kind === 'plain' && !DROP_NOJS) {
+    await padRevealDelay(startedReal);
+    reply.type('text/html; charset=utf-8');
+    return dropRevealPage({
+      onion,
+      id: req.params.id,
+      exists: true,
+      nojsEnabled: DROP_NOJS,
+      revealedText: null,
+      error: 'Enable JavaScript to read this note.',
+    });
+  }
+
+  // Atomic take: capture and destroy synchronously before any await/delay,
+  // so two simultaneous reveals yield exactly one success.
+  const payload =
+    record.kind === 'plain'
+      ? { kind: 'plain', text: record.text }
+      : { kind: 'enc', ct: record.ct, iv: record.iv };
+  record.readAt = now();
+  record.state = 'read';
+  record.ct = null;
+  record.iv = null;
+  record.text = null;
+  dropBurnedEvents.push(Date.now());
+
+  await padRevealDelay(startedReal);
+
+  if (wantsHtml) {
+    reply.type('text/html; charset=utf-8');
+    return dropRevealPage({
+      onion,
+      id: req.params.id,
+      exists: false,
+      nojsEnabled: DROP_NOJS,
+      revealedText: payload.text || '',
+      error: '',
+    });
+  }
+  return reply.send({ ok: true, ...payload });
+}
+
+app.post('/d/:id/reveal', handleRevealDrop);
+
+app.get('/d/:id/status/:receipt', async (req, reply) => {
+  const record = drops.get(req.params.id);
+  if (record) expireDropRecord(record);
+  const ok = record && receiptMatches(record, req.params.receipt);
+
+  reply.code(ok ? 200 : 404).type('text/html; charset=utf-8');
+  return dropStatusPage({
+    onion,
+    state: !ok ? 'missing' : record.readAt ? 'read' : record.state === 'expired' ? 'expired' : 'unread',
+    readAt: ok ? record.readAt : null,
+    nojsEnabled: DROP_NOJS,
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Circuit
 // ---------------------------------------------------------------------------
 app.get('/api/circuit', async (_req, reply) => {
@@ -1695,6 +2007,7 @@ setInterval(() => {
   const t = now();
   const cutoff = t - TTL_MS;
   const idleCutoff = t - ROOM_IDLE_MS;
+  sweepDrops(t);
   for (const room of rooms.values()) {
     if (room.messages.length && room.messages[0].ts < cutoff) {
       room.messages = room.messages.filter((m) => m.ts >= cutoff);
@@ -1766,6 +2079,7 @@ function healthPayload() {
     sessions: [...rooms.values()].reduce((n, r) => n + r.sessions.size, 0),
     waiters: [...rooms.values()].reduce((n, r) => n + r.waiters.size, 0),
     modConfigured: passwordsConfigured(),
+    drops: dropCounts(),
     uptime: Math.floor((now() - startedAt) / 1000),
     onion: Boolean(onion),
   };
