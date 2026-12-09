@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
 import { landingPage, roomPage, notFoundPage, errorPage, modPage } from './render.js';
+import { SPACES } from './spaces.js';
 import { uniqueHandle, COLORS, isReservedHandle, NICK_RE, isValidNick } from './words.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -520,7 +521,8 @@ function roomSummaries() {
 // ---------------------------------------------------------------------------
 // Onion address
 // ---------------------------------------------------------------------------
-let onion = (process.env.ONION_ADDRESS || '').trim() || null;
+const envOnion = (process.env.UMBRA_ONION_ADDRESS || process.env.ONION_ADDRESS || '').trim();
+let onion = /^[a-z2-7]{56}\.onion$/.test(envOnion) ? envOnion : null;
 
 async function readOnion() {
   if (onion) return;
@@ -841,15 +843,15 @@ function buildPoll(room, sinceRaw, session, sinceVersion) {
 // ---------------------------------------------------------------------------
 // Pages
 // ---------------------------------------------------------------------------
-// Opening the onion address lands you in the public lobby by default. The
-// landing page lives at /welcome (sidebar brand links there).
+// The front door: a static landing page. Visiting "/" creates no session, no
+// cookie and no presence entry — the lobby still lives at /r/lobby.
 app.get('/', async (_req, reply) => {
-  return reply.code(303).header('location', `/r/${LOBBY_SLUG}`).send();
+  reply.type('text/html; charset=utf-8');
+  return landingPage({ onion, spaces: SPACES });
 });
 
 app.get('/welcome', async (_req, reply) => {
-  reply.type('text/html; charset=utf-8');
-  return landingPage({ onion, rooms: roomSummaries() });
+  return reply.code(303).header('location', '/').send();
 });
 
 app.get('/r/:slug', async (req, reply) => {

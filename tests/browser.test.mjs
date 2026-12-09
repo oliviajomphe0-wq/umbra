@@ -519,3 +519,62 @@ test('tab hidden for 5+ minutes stops polling; returning resyncs same session', 
     await srv.stop();
   }
 });
+
+test('landing page at 360px: no-JS, no overflow, no session, CTAs work', { skip: engineSkip('chromium') }, async () => {
+  const srv = await startServer();
+  const browser = await playwright.chromium.launch();
+  try {
+    const context = await browser.newContext({
+      javaScriptEnabled: false,
+      viewport: { width: 360, height: 640 },
+    });
+    const page = await context.newPage();
+    const requests = [];
+    page.on('request', (req) => requests.push(req.url()));
+
+    await page.goto(`${srv.base}/`, { waitUntil: 'load' });
+
+    assert.equal(await page.locator('#splash').count(), 0, 'no JS splash on the front door');
+    assert.match(await page.textContent('h1'), /Your private space on Tor\./);
+    assert.match(await page.textContent('.status-pill'), /onion service online/);
+    assert.ok(await page.isVisible('.site-header'), 'header renders without JS');
+
+    const layout = await page.evaluate(() => {
+      const enter = document.querySelector('.site-header .site-enter');
+      const heroEnter = document.querySelector('.front-actions a[href="/r/lobby"]');
+      const create = document.querySelector('.front-actions form button[type="submit"]');
+      const rect = (el) => (el ? el.getBoundingClientRect() : null);
+      return {
+        overflow: document.documentElement.scrollWidth > window.innerWidth + 1,
+        headerEnterHeight: rect(enter)?.height,
+        heroEnterHeight: rect(heroEnter)?.height,
+        createHeight: rect(create)?.height,
+        cards: document.querySelectorAll('.space-card').length,
+        liveCards: document.querySelectorAll('.space-card:not(.is-soon)').length,
+      };
+    });
+    assert.equal(layout.overflow, false, 'no horizontal overflow at 360px');
+    assert.ok(layout.headerEnterHeight >= 44, 'header Enter lobby is a 44px target');
+    assert.ok(layout.heroEnterHeight >= 44, 'hero Enter the lobby is a 44px target');
+    assert.ok(layout.createHeight >= 44, 'Create private room is a 44px target');
+    assert.equal(layout.cards, 2, 'default config renders the two live spaces');
+    assert.equal(layout.liveCards, 2);
+
+    // Zero cross-origin requests, no polling, and no cookies from just visiting.
+    const origin = new URL(srv.base).origin;
+    assert.ok(requests.length > 0, 'page assets were requested');
+    assert.ok(requests.every((u) => new URL(u).origin === origin), `all requests same-origin: ${requests}`);
+    assert.ok(!requests.some((u) => u.includes('/poll')), 'landing never polls');
+    assert.deepEqual(await context.cookies(), [], 'visiting / sets no cookies');
+
+    // The no-JS Create private room form posts to the existing creation flow.
+    await Promise.all([
+      page.waitForURL(/\/r\/[a-z0-9]{12}$/, { waitUntil: 'load' }),
+      page.click('.front-actions form button[type="submit"]'),
+    ]);
+    assert.match(page.url(), /\/r\/[a-z0-9]{12}$/);
+  } finally {
+    await browser.close();
+    await srv.stop();
+  }
+});

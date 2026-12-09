@@ -121,9 +121,9 @@ away, Umbra stops. Pressing **Ctrl+C** (in Termux: volume-down + `C`, or swipe d
 
 1. Copy the `http://….onion` address shown in Termux (long-press to select it).
 2. Open **Tor Browser**, let it connect, and paste the address into its address bar.
-3. You should see the dark Umbra page. Create a room, copy the invite link (it ends in
-   `#k=…`), and send that link to whoever you want to chat with. Nothing works in a normal
-   browser — it must be Tor Browser.
+3. You should see the Umbra landing page. Tap **Enter the lobby** to chat publicly, or
+   **Create private room**, copy the invite link (it ends in `#k=…`), and send that link to
+   whoever you want to chat with. Nothing works in a normal browser — it must be Tor Browser.
 
 ### Keeping your phone awake
 
@@ -145,9 +145,11 @@ live in `~/.umbra/tor/` on the phone. Wipe everything by deleting the `umbra` fo
 
 ## Using it
 
-- **Lobby (the default)** — opening the onion address lands in the permanent public lobby
-  (`/r/lobby`): no invite, no key, plaintext messages labeled **PUBLIC · not end-to-end
-  encrypted** in the header. You pick a nickname (2–20 chars, letters/numbers/dash/underscore,
+- **Landing page** — opening the onion address serves `/`, a static front door with links to
+  the spaces below. It sets no cookie and creates no session or presence entry; it works fully
+  with JavaScript disabled. (`/welcome` redirects to `/`.)
+- **Lobby** — the permanent public lobby lives at `/r/lobby`: no invite, no key, plaintext
+  messages labeled **PUBLIC · not end-to-end encrypted** in the header. You pick a nickname (2–20 chars, letters/numbers/dash/underscore,
   unique in the room, `moderator`-like names reserved) with a Random button; it's kept in
   `sessionStorage` only. Lobby messages still expire after 24 hours.
 - **Create private room** — every private room gets a random 12-character slug and is
@@ -182,6 +184,19 @@ live in `~/.umbra/tor/` on the phone. Wipe everything by deleting the `umbra` fo
 
 Rooms joined from the sidebar are just the slug — no key — so they open locked. Paste the
 invite link (or the `#k=…` value) into the unlock box to read and write.
+
+### Spaces (landing-page cards)
+
+The landing page's **Spaces** grid is driven by one config array, `server/spaces.js`. Each
+entry has `id`, `title`, `description`, `href`, `status` (`live` or `soon`) and `order`.
+Live entries render as clickable cards (a `method: "post"` entry renders a create form
+instead, as Private rooms does); `soon` entries render as dashed, non-clickable cards.
+Adding a future space means adding one object to that array — no template or route changes
+unless the space itself needs a new route. By default only the live Lobby and Private rooms
+cards are rendered; there are no placeholder cards.
+
+Fonts are self-hosted Latin subsets (Inter and JetBrains Mono under `public/fonts/`) — the
+landing page makes zero external requests and needs no JavaScript at all.
 
 ### Moderation (password login, no accounts)
 
@@ -304,8 +319,8 @@ never in a URL.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| `GET` | `/` | redirect to the public lobby (`/r/lobby`) |
-| `GET` | `/welcome` | landing page + room directory |
+| `GET` | `/` | landing page (front door; no cookie/session created) |
+| `GET` | `/welcome` | redirect to `/` (legacy) |
 | `GET` | `/r/:slug` | room page (JS client; server-rendered no-JS fallback) |
 | `GET` | `/r/:slug/poll` | **long-poll** transport: `since=<message id>&v=<state version>&sid=<session>`; holds up to 25 s, returns on change |
 | `POST` | `/r/:slug/send` | send a message (`{ cid, m }` JSON, or form fields for no-JS); idempotent per `cid` |
@@ -544,7 +559,8 @@ knowing which is which matters more than the marketing version.
   a free nickname, and uniqueness only holds among currently-present users, so a nickname
   proves nothing about who someone is (the server-stamped MODERATOR badge, backed by a
   verified password login, remains the only verified mark).
-- **Room enumeration.** The landing page lists live room slugs to any visitor. Slugs are
+- **Room enumeration.** Room pages list live room slugs in the sidebar to any visitor
+  (the landing page itself lists only the fixed Lobby/Private-rooms spaces). Slugs are
   12 random characters, so they are not trivially guessable, but "knowing the address" should
   not be treated as secrecy for a room's existence.
 - **Availability attacks.** Caps and PoW defenses raise the cost of flooding; they do not

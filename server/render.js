@@ -6,8 +6,14 @@ const ESCAPES = {
   "'": '&#39;',
 };
 
+import { SPACES } from './spaces.js';
+
 export function esc(value) {
   return String(value ?? '').replace(/[&<>"']/g, (c) => ESCAPES[c]);
+}
+
+function validOnionAddress(address) {
+  return typeof address === 'string' && /^[a-z2-7]{56}\.onion$/.test(address.trim());
 }
 
 function shortOnion(address) {
@@ -91,7 +97,7 @@ function sidebar({ onion, rooms, active }) {
     : '<p class="rooms-empty">no rooms yet.</p>';
 
   return `<aside class="sidebar" id="sidebar">
-  <a class="brand" href="/welcome" aria-label="umbra home">
+  <a class="brand" href="/" aria-label="umbra home">
     ${markSvg()}
     <span class="brand-name">umbra</span>
   </a>
@@ -135,6 +141,7 @@ export function layout({
   dataKind = '',
   dataModConfigured = '',
   head = '',
+  bare = false,
 }) {
   return `<!doctype html>
 <html lang="en">
@@ -151,70 +158,118 @@ export function layout({
 ${head}
 </head>
 <body class="${esc(bodyClass)}" data-room="${esc(dataRoom)}" data-kind="${esc(dataKind)}" data-mod-configured="${esc(dataModConfigured)}">
-<div class="splash" id="splash" role="status"><span class="splash-dot" aria-hidden="true"></span><span>connecting\u2026</span></div>
+${bare ? '' : `<div class="splash" id="splash" role="status"><span class="splash-dot" aria-hidden="true"></span><span>connecting\u2026</span></div>
 <button class="menu-btn" id="menu-btn" type="button" aria-label="Toggle sidebar" aria-controls="sidebar" aria-expanded="false">
   <span></span><span></span>
 </button>
 <div class="scrim" id="scrim" aria-hidden="true"></div>
-${sidebar({ onion, rooms, active })}
+${sidebar({ onion, rooms, active })}`}
 ${body}
-<script src="/app.js" defer></script>
+${bare ? '' : '<script src="/app.js" defer></script>'}
 </body>
 </html>`;
 }
 
-export function landingPage({ onion, rooms }) {
-  const roomNote = rooms.length
-    ? `<p class="hero-note">${rooms.length} room${rooms.length === 1 ? '' : 's'} on this circuit \u2014 pick one from the sidebar, or make your own.</p>`
-    : '<p class="hero-note">no rooms on this circuit yet. you can be first \u2014 quietly.</p>';
+function heroRingsSvg() {
+  return `<svg class="hero-rings" viewBox="0 0 520 520" aria-hidden="true" focusable="false">
+  <circle cx="260" cy="260" r="244" fill="none" stroke="#a78bfa" stroke-opacity="0.10" stroke-width="1"/>
+  <circle cx="260" cy="260" r="196" fill="none" stroke="#a78bfa" stroke-opacity="0.16" stroke-width="1"/>
+  <circle cx="260" cy="260" r="148" fill="none" stroke="#a78bfa" stroke-opacity="0.22" stroke-width="1"/>
+  <circle cx="260" cy="260" r="100" fill="none" stroke="#a78bfa" stroke-opacity="0.30" stroke-width="1"/>
+  <circle cx="260" cy="260" r="52" fill="none" stroke="#a78bfa" stroke-opacity="0.40" stroke-width="1"/>
+  <circle cx="260" cy="260" r="5" fill="#a78bfa" fill-opacity="0.55"/>
+</svg>`;
+}
 
-  const body = `<main class="landing">
-  <div class="landing-inner">
-    <div class="eyebrow"><span class="eyebrow-dot"></span>tor v3 \u00b7 ephemeral \u00b7 end-to-end</div>
-    <h1 class="hero-title">rooms that<br><span class="accent">forget.</span></h1>
-    <p class="lede">anonymous chatrooms that live only in memory. no accounts, no history, no logs. everything is gone in 24 hours \u2014 or the moment the service restarts.</p>
-    <div class="hero-actions">
-      <a class="btn btn-primary btn-lg" href="/r/lobby">Enter the lobby</a>
-      <form method="post" action="/rooms" data-new-room>
-        <button class="btn btn-ghost btn-lg" type="submit">Create private room</button>
-      </form>
-    </div>
-    ${roomNote}
-    <noscript>
-      <p class="hero-note">JavaScript is off \u2014 rooms created this way are not encrypted. Enable JavaScript for end-to-end encryption.</p>
-    </noscript>
-  </div>
+export function spaceCardHtml(space) {
+  const live = space.status === 'live';
+  const statusLabel = live ? 'Live' : 'Soon';
+  const inner = `<span class="space-status ${live ? 'is-live' : 'is-soon'}"><span class="space-status-dot" aria-hidden="true"></span>${statusLabel}</span>
+      <h3>${esc(space.title)}</h3>
+      <p>${esc(space.description)}</p>`;
 
-  <section class="how" id="how" aria-label="How umbra works">
-    <article class="how-card">
-      <div class="how-num">01</div>
-      <h2>A key, not an account</h2>
-      <p>Rooms are encrypted in your browser. The key rides in the link fragment after the <code>#</code>, so the server only ever relays ciphertext.</p>
-    </article>
-    <article class="how-card">
-      <div class="how-num">02</div>
-      <h2>Nothing is written down</h2>
-      <p>Messages sit in RAM for 24 hours, then a sweeper drops them. Restart the container and every room, handle and key is gone.</p>
-    </article>
-    <article class="how-card">
-      <div class="how-num">03</div>
-      <h2>Tor-shaped by default</h2>
-      <p>This service has no clearnet address. The only way in is a v3 onion service with proof-of-work defenses against flood attacks.</p>
-    </article>
-  </section>
+  if (!live) {
+    return `<article class="space-card is-soon" aria-label="${esc(space.title)} coming soon">${inner}</article>`;
+  }
 
-  <footer class="landing-foot">
-    <span>umbra</span>
-    <span class="mono">no analytics \u00b7 no message storage \u00b7 keys stay in your tab</span>
-  </footer>
-</main>`;
+  if (space.method === 'post') {
+    return `<form class="space-card" method="post" action="${esc(space.href)}">${inner}<span class="space-cta"><button class="btn btn-ghost btn-sm space-submit" type="submit">Create a room</button></span></form>`;
+  }
+
+  return `<a class="space-card" href="${esc(space.href)}">${inner}<span class="space-cta">Open space <span aria-hidden="true">&rarr;</span></span></a>`;
+}
+
+export function landingPage({ onion, spaces = SPACES } = {}) {
+  const onionAddress = validOnionAddress(onion) ? onion.trim() : null;
+  const orderedSpaces = [...spaces]
+    .filter((space) => space && space.id && space.title)
+    .sort((a, b) => (a.order ?? 999) - (b.order ?? 999) || String(a.title).localeCompare(String(b.title)));
+  const cards = orderedSpaces.map(spaceCardHtml).join('\n');
+
+  const body = `<div class="front">
+  <header class="site-header">
+    <nav class="site-nav" aria-label="Primary">
+      <a class="site-logo" href="/" aria-label="Umbra home">${markSvg()}<span>umbra</span></a>
+      <a class="btn btn-ghost site-enter" href="/r/lobby">Enter lobby</a>
+    </nav>
+  </header>
+
+  <main class="site-main">
+    <section class="hero" aria-labelledby="front-title">
+      ${heroRingsSvg()}
+      <div class="hero-copy">
+        <p class="status-pill"><span class="status-dot-live" aria-hidden="true"></span>onion service online</p>
+        <h1 class="front-title" id="front-title">Your private space on Tor.</h1>
+        <p class="front-lede">No accounts and no profiles \u2014 just a shared lobby for quick conversation, and private rooms encrypted in your browser with a key carried in the invite link.</p>
+        <div class="front-actions">
+          <a class="btn btn-primary btn-hero" href="/r/lobby">Enter the lobby</a>
+          <form method="post" action="/rooms" data-new-room><button class="btn btn-ghost btn-hero" type="submit">Create private room</button></form>
+        </div>
+        <p class="front-note">The lobby is public plaintext. Private rooms never send plaintext to the server.</p>
+      </div>
+    </section>
+
+    <section class="front-section" aria-labelledby="spaces-title">
+      <p class="eyebrow"><span class="eyebrow-dot" aria-hidden="true"></span>Spaces</p>
+      <h2 id="spaces-title">Choose a space</h2>
+      <p class="section-lede">Start public, or make a room only people with the invite can read.</p>
+      <div class="spaces-grid">
+${cards}
+      </div>
+    </section>
+
+    <section class="front-section" aria-labelledby="principles-title">
+      <h2 id="principles-title">Quiet by design</h2>
+      <ul class="principles">
+        <li>
+          <h3>No accounts</h3>
+          <p>No profiles, passwords, or email. A random session token exists only for this visit.</p>
+        </li>
+        <li>
+          <h3>No logs</h3>
+          <p>No access logs and no stored chat history. Chat state is kept in memory only.</p>
+        </li>
+        <li>
+          <h3>Messages vanish</h3>
+          <p>Messages expire within 24 hours. Restarting Umbra erases rooms and messages.</p>
+        </li>
+      </ul>
+    </section>
+  </main>
+
+  <footer class="site-footer"><div class="site-footer-inner">
+    ${onionAddress ? `<p class="site-onion-wrap"><span class="footer-label">Onion address</span><code class="site-onion mono">http://${esc(onionAddress)}</code></p>` : ''}
+    <p class="site-footer-note">Best experienced in Tor Browser</p>
+  </div></footer>
+</div>`;
 
   return layout({
-    title: 'umbra \u2014 rooms that forget',
+    title: 'umbra \u2014 your private space on Tor',
     onion,
-    rooms,
+    rooms: [],
     body,
-    bodyClass: 'page-landing',
+    bodyClass: 'page-front',
+    bare: true,
   });
 }
 
@@ -287,6 +342,7 @@ export function roomPage({ onion, rooms, room, handle, color, present, away = 0,
   const body = `<main class="room">
   <header class="room-head">
     <div class="room-id">
+      <a class="room-brand" href="/" aria-label="Umbra home">${markSvg()}<span class="room-brand-name">umbra</span></a>
       <span class="room-hash">#</span>
       <h1 class="room-title">${esc(room.slug)}</h1>
       <span class="pill live"><span class="pill-dot"></span><span id="presence">${present}</span>&nbsp;here</span>

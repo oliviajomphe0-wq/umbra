@@ -8,6 +8,7 @@ import { scryptSync, randomBytes } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { landingPage } from '../server/render.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const FAKE_ONION = `${'a'.repeat(56)}.onion`;
@@ -249,14 +250,100 @@ test('health is loopback-only and absent from the Tor-forwarded port', async () 
 });
 
 // ---------------------------------------------------------------------------
+// Landing page at "/": front door only — no cookie, no session, no side effects
+// ---------------------------------------------------------------------------
+test('landing page serves at / with no cookie or session; CTAs work', async () => {
+  const srv = await startServer({ UMBRA_ONION_ADDRESS: FAKE_ONION, ONION_ADDRESS: '' });
+  try {
+    const before = await srv.health();
+    assert.equal(before.rooms, 0);
+    assert.equal(before.sessions, 0);
+
+    const res = await fetch(`${srv.base}/`, { redirect: 'manual' });
+    assert.equal(res.status, 200);
+    const setCookies = typeof res.headers.getSetCookie === 'function' ? res.headers.getSetCookie() : [];
+    assert.deepEqual(setCookies, [], 'landing sets no cookies');
+    const html = await res.text();
+
+    assert.match(html, /<title>umbra/);
+    assert.match(html, /<h1[^>]*>Your private space on Tor\./);
+    assert.match(html, /onion service online/);
+    assert.match(html, /Enter the lobby/);
+    assert.match(html, /Create private room/);
+    assert.ok(html.includes('Lobby') && html.includes('Private rooms'), 'spaces render');
+    assert.ok(html.includes('No accounts') && html.includes('No logs') && html.includes('Messages vanish'));
+    assert.ok(html.includes(FAKE_ONION), 'footer shows the real onion address');
+    assert.ok(html.includes('Best experienced in Tor Browser'));
+    assert.ok(!html.includes('/welcome'), 'old /welcome landing is gone');
+    assert.ok(!/<script/i.test(html), 'landing needs no JavaScript at all');
+    assert.ok(/<header[\s>]/.test(html) && /<main[\s>]/.test(html) && /<footer[\s>]/.test(html), 'landmarks present');
+    assert.ok((html.match(/<h1[\s>]/g) || []).length === 1, 'exactly one H1');
+
+    // Zero external requests: no absolute http(s) in link/script/img/form targets,
+    // and the stylesheet only loads self-hosted fonts.
+    assert.ok(!/<(?:a|link|script|img|form)\b[^>]+(?:href|src|action)\s*=\s*"https?:\/\//i.test(html));
+    const css = await readFile(path.join(root, 'public', 'styles.css'), 'utf8');
+    assert.ok(!/https?:\/\//.test(css), 'stylesheet has no external URLs');
+    assert.ok(!/@import/.test(css), 'stylesheet has no imports');
+    const urlRefs = [...css.matchAll(/url\(([^)]+)\)/g)].map((m) => m[1].replace(/['"]/g, ''));
+    assert.ok(urlRefs.length > 0 && urlRefs.every((u) => u.startsWith('/fonts/')), 'only self-hosted fonts are loaded');
+
+    // Visiting "/" changed nothing on the server.
+    const after = await srv.health();
+    assert.equal(after.rooms, before.rooms);
+    assert.equal(after.sessions, before.sessions);
+    assert.equal(after.messages, before.messages);
+
+    // The old route folds into the one landing page.
+    const welcome = await fetch(`${srv.base}/welcome`, { redirect: 'manual' });
+    assert.equal(welcome.status, 303);
+    assert.equal(welcome.headers.get('location'), '/');
+
+    // Both CTAs lead to working routes.
+    assert.equal((await fetch(`${srv.base}/r/lobby`)).status, 200);
+    const slug = randomSlug();
+    const create = await fetch(`${srv.base}/rooms`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ slug }),
+      redirect: 'manual',
+    });
+    assert.equal(create.status, 303);
+    assert.equal(create.headers.get('location'), `/r/${slug}`);
+  } finally {
+    await srv.stop();
+  }
+});
+
+test('landing spaces: "soon" renders dashed and non-clickable; live ones link', async () => {
+  const html = landingPage({
+    onion: FAKE_ONION,
+    spaces: [
+      { id: 'later-thing', title: 'Later thing', description: 'Not yet.', href: '/later', status: 'soon', order: 30 },
+      { id: 'lobby', title: 'Lobby', description: 'Open now.', href: '/r/lobby', status: 'live', order: 10 },
+    ],
+  });
+  assert.ok(html.includes('Later thing'));
+  assert.ok(html.includes('is-soon'), 'soon card is dashed/non-clickable styling');
+  assert.ok(html.includes('>Soon<'));
+  assert.ok(!html.includes('href="/later"'), 'soon card has no link target');
+  assert.ok(!/<a[^>]*>(?:(?!href="\/r\/lobby")[^<])*Later thing/.test(html));
+  assert.ok(html.includes('href="/r/lobby"'), 'live card links to its route');
+  assert.ok(html.indexOf('Lobby') < html.indexOf('Later thing'), 'cards follow config order');
+
+  const noOnion = landingPage({ onion: null, spaces: [] });
+  assert.ok(!noOnion.includes('class="site-onion"'), 'onion address is hidden when unavailable');
+  assert.ok(noOnion.includes('Best experienced in Tor Browser'));
+});
+
+// ---------------------------------------------------------------------------
 // Lobby is the default; messages are monotonic, cursor-fetched and expire
 // ---------------------------------------------------------------------------
 test('lobby is the default room; ids are monotonic and messages expire', async () => {
   const srv = await startServer({ UMBRA_TTL_MS: '700', UMBRA_SWEEP_MS: '100' });
   try {
     const home = await fetch(`${srv.base}/`, { redirect: 'manual' });
-    assert.equal(home.status, 303);
-    assert.equal(home.headers.get('location'), '/r/lobby');
+    assert.equal(home.status, 200, '"/" is the landing page now, not a redirect');
 
     const c = httpClient(srv.base, 'lobby');
     const page = await c.page('/r/lobby');
