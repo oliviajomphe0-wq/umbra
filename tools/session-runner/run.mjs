@@ -1,6 +1,7 @@
 // Tor Session Runner: lightweight simulated visitors for one Umbra lobby.
 // Built-ins only for HTTP/SOCKS. Run `node tools/session-runner/run.mjs --help`.
 import http from 'node:http';
+import readline from 'node:readline';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -10,6 +11,7 @@ import { pathToFileURL } from 'node:url';
 import { Socks5Agent, parseSocksEndpoint } from './socks.mjs';
 import { SessionClient } from './client.mjs';
 import {
+  PERSONAS,
   personaFor,
   chattyIntervalMs,
   chattyFirstDelayMs,
@@ -51,6 +53,7 @@ export function parseArgs(argv = process.argv.slice(2)) {
     maxRequestsPerMin: 60,
     timeScale: 1,
     persona: null,
+    control: false,
     help: false,
   };
   for (let i = 0; i < argv.length; i += 1) {
@@ -61,6 +64,7 @@ export function parseArgs(argv = process.argv.slice(2)) {
     }
     if (arg === '--direct') { opts.direct = true; continue; }
     if (arg === '--both') { opts.both = true; continue; }
+    if (arg === '--control') { opts.control = true; continue; }
     const eq = arg.indexOf('=');
     const key = eq >= 0 ? arg.slice(0, eq) : arg;
     const value = eq >= 0 ? arg.slice(eq + 1) : argv[++i];
@@ -225,7 +229,7 @@ class RunnerSession {
   }
 
   scheduleFrom(now) {
-    const s = this.scaled;
+    const s = (ms) => this.scaled(ms);
     switch (this.persona) {
       case 'chatty':
         this.nextSendAt = now + s(chattyFirstDelayMs());
@@ -265,6 +269,21 @@ class RunnerSession {
     this.stopped = true;
     this.joinError = lastErr ? String(lastErr.message || lastErr) : 'join failed';
     return false;
+  }
+
+  async stopSession() {
+    this.stopped = true;
+    this.stopPolling = true;
+    try {
+      await this.client.leave();
+    } catch {
+      /* best-effort, like the beacon */
+    }
+  }
+
+  setPersona(persona) {
+    this.persona = persona;
+    this.scheduleFrom(Date.now());
   }
 
   async personaTick(now) {
@@ -442,6 +461,7 @@ class RunnerSession {
 
   summary() {
     return {
+      id: this.directoryId || this.key,
       key: this.key,
       persona: this.persona,
       mode: this.mode,
@@ -449,9 +469,128 @@ class RunnerSession {
       stopped: this.stopped,
       errors: this.metrics.filter((m) => m.error || m.status >= 400).length,
       requests: this.metrics.length,
+      lastLatencyMs: this.lastLatencyMs,
+      seen: this.seenCount(),
       lastState: this.selfState || null,
     };
   }
+}
+
+
+async function runControlMode(opts, { directTarget, torTarget, socks, thresholds, tracker, disagreements, lifecycle }) {
+  const sessions = new Map();
+  let seq = 0;
+  const emit = (obj) => process.stdout.write(JSON.stringify(obj) + '\n');
+  const snapshot = () => ({
+    type: 'tick',
+    sessions: [...sessions.values()].map((s) => s.summary()),
+    disagreements,
+    lifecycleMismatches: lifecycle.mismatches,
+  });
+  emit({ type: 'ready', sessions: [] });
+  const tickTimer = setInterval(() => emit(snapshot()), 2000);
+
+  let stoppingAll = false;
+  async function stopAll() {
+    if (stoppingAll) return;
+    stoppingAll = true;
+    stopping = true;
+    clearInterval(tickTimer);
+    for (const s of sessions.values()) {
+      try { await s.stopSession(); } catch { /* best-effort */ }
+    }
+    const delivery = tracker.deliveryStats([...sessions.values()].map((s) => s.key));
+    emit({
+      type: 'summary',
+      summary: {
+        sessions: [...sessions.values()].map((s) => s.summary()),
+        messageDelivery: delivery,
+        presenceDisagreements: disagreements.length,
+        lifecycleMismatches: lifecycle.mismatches.length,
+        longestMessageDelayMs: delivery.longestDelayMs,
+      },
+    });
+    setTimeout(() => process.exit(0), 50);
+  }
+  process.once('SIGINT', () => { stopAll(); });
+  process.once('SIGTERM', () => { stopAll(); });
+
+  const rl = readline.createInterface({ input: process.stdin, terminal: false });
+  for await (const line of rl) {
+    if (!line.trim()) continue;
+    let cmd;
+    try {
+      cmd = JSON.parse(line);
+    } catch {
+      emit({ type: 'error', message: 'invalid JSON command' });
+      continue;
+    }
+    try {
+      if (cmd.type === 'start-session') {
+        const id = typeof cmd.id === 'string' && /^s\d+$/.test(cmd.id) ? cmd.id : `s${seq}`;
+        if (sessions.size >= 5) { emit({ type: 'error', message: 'session cap reached' }); continue; }
+        if (sessions.has(id)) { emit({ type: 'error', message: `session ${id} already running` }); continue; }
+        const mode = cmd.mode || (opts.both || opts.direct ? 'direct' : 'tor');
+        if (!['direct', 'tor'].includes(mode)) { emit({ type: 'error', message: 'invalid mode' }); continue; }
+        const persona =
+          !cmd.persona || cmd.persona === 'random'
+            ? personaFor(sessions.size, opts.scenario)
+            : cmd.persona;
+        if (!PERSONAS.includes(persona)) { emit({ type: 'error', message: 'invalid persona' }); continue; }
+        const target = mode === 'tor' ? torTarget : directTarget;
+        if (!target) { emit({ type: 'error', message: 'tor target unavailable' }); continue; }
+        const session = new RunnerSession({
+          index: seq,
+          localIndex: sessions.size,
+          mode,
+          target,
+          socks,
+          persona,
+          scenario: opts.scenario,
+          timeScale: opts.timeScale,
+          budgetPerMin: opts.maxRequestsPerMin,
+          tracker,
+          disagreements,
+          lifecycle,
+        });
+        seq += 1;
+        session.thresholds = thresholds;
+        session.directoryId = id;
+        sessions.set(id, session);
+        const ok = await session.start();
+        if (ok) {
+          session.pollLoop();
+          session.actionLoop();
+        }
+        emit({ type: 'session', session: session.summary() });
+        emit(snapshot());
+      } else if (cmd.type === 'stop-session') {
+        const session = sessions.get(cmd.id);
+        if (session) {
+          await session.stopSession();
+          sessions.delete(cmd.id);
+          emit({ type: 'session-removed', id: cmd.id });
+          emit(snapshot());
+        }
+      } else if (cmd.type === 'set-persona') {
+        const session = sessions.get(cmd.id);
+        if (!session) { emit({ type: 'error', message: 'unknown session' }); continue; }
+        if (!PERSONAS.includes(cmd.persona)) { emit({ type: 'error', message: 'invalid persona' }); continue; }
+        session.setPersona(cmd.persona);
+        emit({ type: 'session', session: session.summary() });
+      } else if (cmd.type === 'stop-all') {
+        await stopAll();
+        return;
+      } else if (cmd.type === 'status') {
+        emit(snapshot());
+      } else {
+        emit({ type: 'error', message: `unknown command: ${cmd.type}` });
+      }
+    } catch (err) {
+      emit({ type: 'error', message: String(err?.message || err) });
+    }
+  }
+  await stopAll();
 }
 
 function renderLive(sessions, meta) {
@@ -521,6 +660,10 @@ async function main() {
   const disagreements = [];
   const disagreementKeys = new Set();
   const lifecycle = { mismatches: [], transitionDelays: [] };
+  if (opts.control) {
+    await runControlMode(opts, { directTarget, torTarget, socks, thresholds, tracker, disagreements, lifecycle });
+    return;
+  }
   const sessions = descriptors.map((d, index) => {
     const persona = opts.persona || personaFor(d.localIndex, opts.scenario);
     const s = new RunnerSession({

@@ -550,6 +550,44 @@ node tools/session-runner/run.mjs --sessions 3 --scenario mixed --duration 60s -
 
 ---
 
+## Umbra Control (local dashboard)
+
+`tools/control/` is a small supervisor + dashboard for running everything from taps instead
+of commands. It binds **127.0.0.1 only** (`UMBRA_CONTROL_PORT`, default 3100), is never
+forwarded through Tor (the torrc forwards only the app port, and the main app 404s every
+control route), and protects itself with a scrypt dashboard password
+(`~/.umbra/dashboard-password-hash`, set by `scripts/set-dashboard-password.sh`), an
+HttpOnly `SameSite=Strict` 30-day session cookie, a Host allowlist, an Origin check on
+every POST, a per-session CSRF token, and a global failed-login lockout with backoff. The
+dashboard password must differ from both the mod and admin passwords. Children are spawned
+with argument arrays from fixed allowlists only — no free-text input ever reaches a process —
+and log views are redacted (tokens/password-like strings never displayed). The supervisor
+never reads or touches the Tor secret key directory.
+
+One-time setup (in Termux):
+
+```bash
+bash scripts/install-dashboard.sh   # sets the dashboard password, then autostarts on Termux open
+```
+
+Then open http://127.0.0.1:3100 (the installer also prints that line), log in, and pin it
+with your browser's **Add to Home screen**. The dashboard starts when Termux opens
+(`setsid nohup`, `termux-wake-lock`); `scripts/uninstall-dashboard.sh` removes the autostart
+block (password/settings are kept). From the dashboard you can start/stop/restart Umbra
+(app + Tor, with stale-PID cleanup, auto-restart capped at 3 per 10 minutes, and optional
+auto-start), watch the onion address, uptime and lobby presence, run and live-control
+session-runner tests (open/close individual sessions, per-session personas), read the last
+50 redacted log lines, and see consistency problems and run summaries. Status updates arrive
+over Server-Sent Events with polling fallback; losing the supervisor shows
+“dashboard disconnected”.
+
+Limits: Termux must be running (Android battery optimisation can kill it — allow
+Unrestricted battery as in the phone setup above); restarting Umbra wipes rooms, unread
+drops and moderator sessions; the runner tests the server and HTTP protocol, not the
+browser UI.
+
+---
+
 ## Threat model
 
 This section is deliberately blunt. Umbra reduces some risks a lot and others barely at all;

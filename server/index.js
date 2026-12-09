@@ -2079,6 +2079,7 @@ function healthPayload() {
     sessions: [...rooms.values()].reduce((n, r) => n + r.sessions.size, 0),
     waiters: [...rooms.values()].reduce((n, r) => n + r.waiters.size, 0),
     modConfigured: passwordsConfigured(),
+    presence: rooms.get(LOBBY_SLUG) ? presenceCounts(rooms.get(LOBBY_SLUG)) : { here: 0, away: 0 },
     drops: dropCounts(),
     uptime: Math.floor((now() - startedAt) / 1000),
     onion: Boolean(onion),

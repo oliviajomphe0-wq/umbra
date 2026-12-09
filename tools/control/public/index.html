@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex">
+<title>Umbra Control</title>
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<div class="banner-disconnected" id="disconnected" hidden role="alert">dashboard disconnected</div>
+
+<section class="login-view" id="login-view" hidden>
+  <div class="login-card">
+    <div class="brand"><svg class="mark" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="10" fill="none" stroke="currentColor" stroke-opacity="0.22" stroke-width="1.2"/><circle cx="12" cy="12" r="6.2" fill="none" stroke="currentColor" stroke-opacity="0.5" stroke-width="1.2"/><circle cx="12" cy="12" r="2.4" fill="currentColor"/></svg><span>Umbra Control</span></div>
+    <h1>Sign in</h1>
+    <form id="login-form" method="post" action="/api/login">
+      <label class="field">Dashboard password
+        <input class="input" id="login-password" name="password" type="password" autocomplete="current-password" autocapitalize="off" spellcheck="false" required>
+      </label>
+      <p class="form-error" id="login-error" hidden></p>
+      <button class="btn btn-primary btn-block" id="login-btn" type="submit">Unlock</button>
+    </form>
+    <p class="hint">Local only (127.0.0.1). Set the password once with <code>scripts/set-dashboard-password.sh</code>.</p>
+  </div>
+</section>
+
+<div class="dash" id="dash-view" hidden>
+  <header class="dash-header">
+    <div class="brand"><svg class="mark" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="10" fill="none" stroke="currentColor" stroke-opacity="0.22" stroke-width="1.2"/><circle cx="12" cy="12" r="6.2" fill="none" stroke="currentColor" stroke-opacity="0.5" stroke-width="1.2"/><circle cx="12" cy="12" r="2.4" fill="currentColor"/></svg><span>Umbra Control</span></div>
+    <button class="btn btn-ghost btn-sm" id="logout-btn" type="button">Log out</button>
+  </header>
+
+  <main class="dash-main">
+    <section class="card" aria-labelledby="server-title">
+      <div class="card-head">
+        <h2 id="server-title">Server</h2>
+        <span class="state-pill" id="server-state"><span class="state-dot" aria-hidden="true"></span><span id="server-state-text">Stopped</span></span>
+      </div>
+
+      <label class="power-row">
+        <span class="power-label">Umbra (app + Tor)</span>
+        <span class="switch"><input type="checkbox" id="power-switch" role="switch" aria-label="Umbra power"><span class="switch-track" aria-hidden="true"></span></span>
+      </label>
+      <p class="danger-note" id="stop-note" hidden>Stopping clears all rooms, unread dead drops and moderator sessions.</p>
+      <p class="server-error" id="server-error" hidden></p>
+
+      <dl class="facts">
+        <div><dt>Onion address</dt><dd><code class="mono onion-text" id="onion-address">\u2014</code> <button class="btn btn-ghost btn-sm" id="copy-onion" type="button">Copy</button></dd></div>
+        <div><dt>Uptime</dt><dd class="mono" id="uptime">0:00</dd></div>
+        <div><dt>In lobby</dt><dd class="mono" id="present-count">0 here</dd></div>
+      </dl>
+
+      <div class="row-actions">
+        <button class="btn btn-ghost" id="restart-btn" type="button">Restart</button>
+        <button class="btn btn-ghost" id="open-umbra-btn" type="button">Open Umbra</button>
+      </div>
+
+      <div class="settings">
+        <label class="setting-row"><span>Auto-restart if it crashes <small>(max 3 per 10 minutes)</small></span><span class="switch"><input type="checkbox" id="setting-auto-restart" role="switch"><span class="switch-track" aria-hidden="true"></span></span></label>
+        <label class="setting-row"><span>Keep phone awake</span><span class="switch"><input type="checkbox" id="setting-keep-awake" role="switch"><span class="switch-track" aria-hidden="true"></span></span></label>
+        <label class="setting-row"><span>Auto-start Umbra with the dashboard</span><span class="switch"><input type="checkbox" id="setting-auto-start" role="switch"><span class="switch-track" aria-hidden="true"></span></span></label>
+      </div>
+    </section>
+
+    <section class="card" aria-labelledby="test-title">
+      <div class="card-head">
+        <h2 id="test-title">Test sessions</h2>
+        <span class="state-pill" id="runner-state"><span class="state-dot" aria-hidden="true"></span><span id="runner-state-text">Not running</span></span>
+      </div>
+
+      <div class="field-row">
+        <span class="field-label" id="sessions-label">Sessions</span>
+        <div class="stepper" role="group" aria-labelledby="sessions-label">
+          <button class="stepper-btn" id="sessions-minus" type="button" aria-label="Fewer sessions">\u2212</button>
+          <output class="stepper-value mono" id="sessions-value" aria-live="polite">3</output>
+          <button class="stepper-btn" id="sessions-plus" type="button" aria-label="More sessions">+</button>
+        </div>
+      </div>
+
+      <div class="select-grid">
+        <label class="field">Duration
+          <select class="input" id="duration-select">
+            <option value="300">5 min</option>
+            <option value="600" selected>10 min</option>
+            <option value="1800">30 min</option>
+            <option value="3600">1 hour</option>
+            <option value="until-stop">Until I stop it</option>
+          </select>
+        </label>
+        <label class="field">Mode
+          <select class="input" id="mode-select">
+            <option value="direct" selected>Direct</option>
+            <option value="tor">Through Tor</option>
+            <option value="both">Both</option>
+          </select>
+        </label>
+        <label class="field">Scenario
+          <select class="input" id="scenario-select">
+            <option value="mixed" selected>mixed</option>
+            <option value="join-storm">join-storm</option>
+            <option value="slow-bleed">slow-bleed</option>
+            <option value="reconnect-chaos">reconnect-chaos</option>
+          </select>
+        </label>
+      </div>
+
+      <div class="session-rows" id="session-rows"></div>
+
+      <p class="hint" id="runner-hint">Start Umbra first to run a test.</p>
+      <div class="row-actions">
+        <button class="btn btn-primary btn-big" id="start-test-btn" type="button">Start test</button>
+        <button class="btn btn-danger-ghost btn-big" id="stop-test-btn" type="button" hidden>Stop test</button>
+      </div>
+
+      <div class="runner-banner" id="runner-banner" hidden role="alert"></div>
+      <div class="live-wrap" id="live-wrap" hidden>
+        <table class="live-table">
+          <thead><tr><th>Session</th><th>State</th><th>Latency</th><th>Errors</th><th>Seen</th></tr></thead>
+          <tbody id="live-body"></tbody>
+        </table>
+      </div>
+      <div class="summary-box" id="summary-box" hidden></div>
+    </section>
+
+    <section class="card" aria-labelledby="logs-title">
+      <div class="card-head">
+        <h2 id="logs-title">Logs</h2>
+        <button class="btn btn-ghost btn-sm" id="refresh-logs-btn" type="button">Refresh</button>
+      </div>
+      <pre class="logs mono" id="logs" tabindex="0">No logs yet.</pre>
+      <p class="hint">Last 50 lines of Umbra output. Secrets are redacted and this view is read-only.</p>
+    </section>
+  </main>
+</div>
+
+<script src="/app.js" defer></script>
+</body>
+</html>
