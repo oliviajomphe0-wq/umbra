@@ -10,7 +10,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
-import { landingPage, roomPage, notFoundPage, errorPage, modPage, dropCreatePage, dropRevealPage, dropStatusPage, dropCreatedPage } from './render.js';
+import { esc, landingPage, roomPage, notFoundPage, errorPage, modPage, dropCreatePage, dropRevealPage, dropStatusPage, dropCreatedPage, guideIndexPage, guideArticlePage, guideSearchPage, guideUnavailablePage, guideSimplePage } from './render.js';
+import { loadGuide, searchGuide, renderGuideArticle, GuideError } from './guide.js';
 import { SPACES } from './spaces.js';
 import { uniqueHandle, COLORS, isReservedHandle, NICK_RE, isValidNick } from './words.js';
 
@@ -1049,6 +1050,128 @@ app.get('/', async (_req, reply) => {
 
 app.get('/welcome', async (_req, reply) => {
   return reply.code(303).header('location', '/').send();
+});
+
+// ---------------------------------------------------------------------------
+// Guide: server-rendered Markdown articles from content/guide/. Broken
+// content never stops the app: the loader error is logged with file and
+// field, and /guide serves a "temporarily unavailable" page until an admin
+// reloads fixed content. Visiting guide pages creates no session, cookie
+// or presence entry.
+// ---------------------------------------------------------------------------
+const GUIDE_DIR = process.env.UMBRA_GUIDE_DIR || path.join(__dirname, '..', 'content', 'guide');
+let guideState = { guide: null, error: null };
+
+function guideErrorText(err) {
+  return err instanceof GuideError
+    ? `${err.file}: ${err.field}: ${err.reason}`
+    : String(err && err.message ? err.message : err);
+}
+
+function tryLoadGuide() {
+  try {
+    const guide = loadGuide(GUIDE_DIR);
+    guideState = { guide, error: null };
+    return { ok: true, guide };
+  } catch (err) {
+    // Keep any previously loaded (live) content; remember the new error.
+    guideState = { guide: guideState.guide, error: err };
+    console.error(`[guide] content unavailable: ${guideErrorText(err)}`);
+    return { ok: false, error: err };
+  }
+}
+
+{
+  const initial = tryLoadGuide();
+  if (initial.ok) console.log(`[guide] loaded ${initial.guide.articles.length} article(s) from ${GUIDE_DIR}`);
+}
+
+// Admin check WITHOUT minting a session: cookie token only (never the
+// query-string sid), looked up in the same grant table mod login uses.
+function hasAdminCookie(req) {
+  const token = parseCookies(req.headers.cookie)[COOKIE_NAME];
+  if (!token || !SID_RE.test(token)) return false;
+  refreshPasswordConfig();
+  const grant = modGrants.get(token);
+  if (!grant || grant.expires <= now()) {
+    if (grant) modGrants.delete(token);
+    return false;
+  }
+  return grant.role === 'admin';
+}
+
+function guideUnavailable(req, reply) {
+  reply.code(503).type('text/html; charset=utf-8');
+  // Public page stays generic; guideState.error detail was already logged
+  // by tryLoadGuide() and is only shown on the admin reload result page.
+  return guideUnavailablePage({
+    onion,
+    isAdmin: hasAdminCookie(req),
+  });
+}
+
+app.get('/guide', async (req, reply) => {
+  if (!guideState.guide) return guideUnavailable(req, reply);
+  reply.type('text/html; charset=utf-8');
+  return guideIndexPage({ onion, guide: guideState.guide, isAdmin: hasAdminCookie(req) });
+});
+
+app.get('/guide/search', async (req, reply) => {
+  if (!guideState.guide) return guideUnavailable(req, reply);
+  const query = typeof req.query?.q === 'string' ? req.query.q : '';
+  reply.type('text/html; charset=utf-8');
+  return guideSearchPage({ onion, query, results: searchGuide(guideState.guide, query) });
+});
+
+app.get('/guide/:slug', async (req, reply) => {
+  if (!guideState.guide) return guideUnavailable(req, reply);
+  const article = guideState.guide.bySlug.get(req.params.slug);
+  if (!article) {
+    reply.code(404).type('text/html; charset=utf-8');
+    return notFoundPage({ onion, rooms: roomSummaries() });
+  }
+  const { html, toc } = renderGuideArticle(article);
+  reply.type('text/html; charset=utf-8');
+  return guideArticlePage({ onion, article, html, toc, prev: article.prev, next: article.next });
+});
+
+// Admin-only content reload: re-reads and revalidates the guide files
+// without a restart. CSRF-safe the same way every other state-changing
+// form here is: admin cookie (SameSite=Strict, so cross-site posts never
+// carry it), cookie-only token (query sids are ignored), and an Origin
+// check. A failed reload keeps the old content live and reports the error.
+app.post('/guide/reload', async (req, reply) => {
+  if (!originAllowed(req)) {
+    reply.code(403).type('text/html; charset=utf-8');
+    return guideSimplePage({
+      onion,
+      title: 'Reload refused',
+      body: '<h1 class="guide-title">Reload refused</h1><p>The request origin did not match this site.</p><p><a href="/guide">Back to the guide</a></p>',
+    });
+  }
+  if (!hasAdminCookie(req)) {
+    reply.code(403).type('text/html; charset=utf-8');
+    return guideSimplePage({
+      onion,
+      title: 'Reload refused',
+      body: '<h1 class="guide-title">Admins only</h1><p>Reloading guide content requires an admin login.</p><p><a href="/guide">Back to the guide</a></p>',
+    });
+  }
+  const result = tryLoadGuide();
+  if (result.ok) {
+    return reply.code(303).header('location', '/guide').send();
+  }
+  const err = result.error;
+  reply.code(422).type('text/html; charset=utf-8');
+  const detail =
+    err instanceof GuideError
+      ? `<p class="guide-error">Content problem in <code>${esc(err.file)}</code><br>Field: <code>${esc(err.field)}</code><br>${esc(err.reason)}</p>`
+      : '<p class="guide-error">The guide content could not be loaded.</p>';
+  return guideSimplePage({
+    onion,
+    title: 'Reload failed',
+    body: `<h1 class="guide-title">Reload failed</h1><p>${guideState.guide ? 'The previous guide content is still live.' : 'The guide remains unavailable.'} Fix the problem below, then reload again.</p>${detail}<p><a href="/guide">Back to the guide</a></p>`,
+  });
 });
 
 app.get('/r/:slug', async (req, reply) => {
