@@ -47,7 +47,6 @@ export function parseArgs(argv = process.argv.slice(2)) {
     scenario: 'mixed',
     duration: '10m',
     direct: false,
-    both: false,
     target: null,
     socks: '127.0.0.1:9050',
     maxRequestsPerMin: 60,
@@ -62,8 +61,9 @@ export function parseArgs(argv = process.argv.slice(2)) {
       opts.help = true;
       continue;
     }
+    // --direct is an undocumented CLI diagnostic only (loopback bypass);
+    // the dashboard/control protocol always runs through Tor.
     if (arg === '--direct') { opts.direct = true; continue; }
-    if (arg === '--both') { opts.both = true; continue; }
     if (arg === '--control') { opts.control = true; continue; }
     const eq = arg.indexOf('=');
     const key = eq >= 0 ? arg.slice(0, eq) : arg;
@@ -559,8 +559,11 @@ async function runControlMode(opts, { directTarget, torTarget, socks, thresholds
         const id = typeof cmd.id === 'string' && /^s\d+$/.test(cmd.id) ? cmd.id : `s${seq}`;
         if (sessions.size >= 5) { emit({ type: 'error', message: 'session cap reached' }); continue; }
         if (sessions.has(id)) { emit({ type: 'error', message: `session ${id} already running` }); continue; }
-        const mode = cmd.mode || (opts.both || opts.direct ? 'direct' : 'tor');
-        if (!['direct', 'tor'].includes(mode)) { emit({ type: 'error', message: 'invalid mode' }); continue; }
+        if (cmd.mode !== undefined) {
+          emit({ type: 'error', message: 'mode is not accepted in control mode; sessions always run through Tor' });
+          continue;
+        }
+        const mode = 'tor';
         const persona =
           !cmd.persona || cmd.persona === 'random'
             ? personaFor(sessions.size, opts.scenario)
@@ -641,7 +644,7 @@ async function main() {
   const opts = parseArgs();
   if (opts.help) {
     console.log(
-      'Usage: node tools/session-runner/run.mjs --sessions 5 --scenario mixed --duration 10m [--direct] [--both] [--target http://127.0.0.1:3000] [--time-scale 1]',
+      'Usage: node tools/session-runner/run.mjs --sessions 5 --scenario mixed --duration 10m [--time-scale 1]  (runs through Tor to your own onion)',
     );
     return;
   }
@@ -656,7 +659,7 @@ async function main() {
 
   const directTarget = validateTargetUrl(opts.target || 'http://127.0.0.1:3000', 'direct', allowedOnion).toString();
   let torTarget = null;
-  if (opts.both || !opts.direct) {
+  if (!opts.direct) {
     if (!allowedOnion) {
       throw new Error(
         'no own onion address found (looked in UMBRA_ONION_ADDRESS, ONION_ADDRESS, ~/.umbra/tor/hostname); refusing to guess a target',
@@ -675,11 +678,8 @@ async function main() {
   const addSessions = (mode, count, target) => {
     for (let i = 0; i < count; i += 1) descriptors.push({ mode, target, localIndex: i });
   };
-  if (opts.both) {
-    const torCount = Math.ceil(opts.sessions / 2);
-    addSessions('tor', torCount, torTarget);
-    addSessions('direct', opts.sessions - torCount, directTarget);
-  } else if (opts.direct) {
+  if (opts.direct) {
+    // CLI diagnostic only (loopback bypass); the dashboard never uses this.
     addSessions('direct', opts.sessions, directTarget);
   } else {
     addSessions('tor', opts.sessions, torTarget);

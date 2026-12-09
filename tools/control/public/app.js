@@ -11,6 +11,7 @@
   const localEnabled = [true, true, true, false, false];
   const localPersonas = ['random', 'random', 'random', 'random', 'random'];
   let lastRunnerRunning = false;
+  let logsSource = 'app';
 
   async function api(path, { method = 'GET', body = null, csrf = null } = {}) {
     const headers = {};
@@ -225,6 +226,26 @@
     const errEl = $('server-error');
     errEl.hidden = !server.error;
     errEl.textContent = server.error || '';
+    const linesEl = $('server-error-lines');
+    if (linesEl) {
+      const detail = (server.errorLines || []).join('\n');
+      linesEl.hidden = !detail;
+      linesEl.textContent = detail;
+    }
+    const tor = server.tor || {};
+    const torEl = $('tor-status');
+    if (torEl) {
+      torEl.textContent =
+        !tor.running && !tor.ready
+          ? 'Not running'
+          : tor.ready
+            ? 'Ready'
+            : tor.bootstrapPercent != null
+              ? `Connecting… ${tor.bootstrapPercent}%`
+              : 'Connecting…';
+    }
+    const cleanupBtn = $('cleanup-retry-btn');
+    if (cleanupBtn) cleanupBtn.hidden = server.state !== 'error';
     $('onion-address').textContent = server.onion || '—';
     $('uptime').textContent = fmtUptime(server.uptimeSec);
     const away = Number(server.presentAway) || 0;
@@ -247,11 +268,24 @@
     $('stop-test-btn').hidden = !runner.running;
     const online = server.state === 'online';
     $('start-test-btn').disabled = !online || runner.running;
+    // Every test control stays disabled until Umbra is fully Online (app
+    // healthy AND Tor bootstrapped), then enables immediately.
+    for (const id of ['duration-select', 'scenario-select', 'sessions-minus', 'sessions-plus']) {
+      const el = $(id);
+      if (el) el.disabled = !online;
+    }
+    document.querySelectorAll('#session-rows select, #session-rows input').forEach((el) => {
+      el.disabled = !online;
+    });
     $('runner-hint').textContent = online
       ? runner.running
         ? 'Flip a session switch to open or close it live.'
-        : 'Pick sessions and personas, then start.'
-      : 'Start Umbra first to run a test.';
+        : 'Pick sessions and personas, then start. Tests run through Tor to your own onion address.'
+      : server.state === 'starting'
+        ? 'Umbra is not online yet — Tor is still connecting. Tests unlock as soon as it is ready.'
+        : server.state === 'error'
+          ? 'Umbra is not online, so tests cannot run. Fix the server above (or tap “Clean up and retry”), then try again.'
+          : 'Start Umbra first to run a test. Tests run through Tor, so they unlock when it is Online.';
 
     // Session rows reflect live runner sessions.
     const liveById = new Map((runner.sessions || []).map((s) => [s.id, s]));
@@ -324,8 +358,9 @@
       box.textContent = '';
     }
 
-    const logLines = (state.logs?.umbra?.length ? state.logs.umbra : state.logs?.tor) || [];
-    $('logs').textContent = logLines.length ? logLines.join('\n') : 'No logs yet.';
+    const logLines = state.logs?.[logsSource] || [];
+    const logsEl = $('logs');
+    if (logsEl) logsEl.textContent = logLines.length ? logLines.join('\n') : 'No logs yet.';
   }
 
   async function refreshState() {
@@ -511,7 +546,6 @@
     const { data } = await post('/api/runner/start', {
       sessions,
       scenario: $('scenario-select').value,
-      mode: $('mode-select').value,
       durationSec: dur === 'until-stop' ? null : Number(dur),
     });
     if (data && data.ok === false) {
@@ -524,6 +558,28 @@
     await post('/api/runner/stop');
     refreshState();
   });
+
+  $('cleanup-retry-btn')?.addEventListener('click', async () => {
+    await post('/api/server/cleanup-retry');
+    refreshState();
+  });
+
+  $('logs-source')?.addEventListener('change', (event) => {
+    logsSource = event.target.value;
+    refreshState();
+  });
+
+  // Auto-refresh the logs while the card is on screen (SSE also pushes).
+  const logsCard = $('logs-card');
+  if (logsCard && 'IntersectionObserver' in window) {
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) refreshState();
+      },
+      { threshold: 0.15 },
+    );
+    observer.observe(logsCard);
+  }
 
   $('refresh-logs-btn')?.addEventListener('click', refreshState);
 

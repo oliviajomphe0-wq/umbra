@@ -270,7 +270,7 @@ button { cursor: pointer; }
 
 .select-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 10px;
   margin-top: 10px;
 }
@@ -335,6 +335,9 @@ button { cursor: pointer; }
   overflow-wrap: anywhere;
 }
 .summary-box h3 { margin: 0 0 8px; font-size: 12px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--accent); }
+
+.error-detail { max-height: 130px; margin-top: 8px; }
+.logs-select { min-width: 150px; }
 
 .logs {
   margin: 14px 0 0;

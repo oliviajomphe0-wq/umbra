@@ -575,9 +575,13 @@ with your browser's **Add to Home screen**. The dashboard starts when Termux ope
 (`setsid nohup`, `termux-wake-lock`); `scripts/uninstall-dashboard.sh` removes the autostart
 block (password/settings are kept). From the dashboard you can start/stop/restart Umbra
 (app + Tor, with stale-PID cleanup, auto-restart capped at 3 per 10 minutes, and optional
-auto-start), watch the onion address, uptime and lobby presence, run and live-control
-session-runner tests (open/close individual sessions, per-session personas), read the last
-50 redacted log lines, and see consistency problems and run summaries. Status updates arrive
+auto-start), watch the onion address, uptime, lobby presence and Tor bootstrap status, run and live-control
+session-runner tests (open/close individual sessions, per-session personas — always through Tor
+to your own onion address), pick which log to read (App/Tor/Runner/Control, last 50 redacted lines;
+app and Tor logs are `app.log`/`tor.log` in the data folder), and see consistency problems and run summaries.
+Restart is deterministic (the old Tor is fully stopped and its ports/lock verified free before a new one
+starts); if anything gets wedged, “Clean up and retry” stops leftovers, clears a stale Tor lock and starts
+clean. Status updates arrive
 over Server-Sent Events with polling fallback; losing the supervisor shows
 “dashboard disconnected”.
 

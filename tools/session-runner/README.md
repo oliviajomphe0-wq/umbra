@@ -30,7 +30,7 @@ IsolateSOCKSAuth 1
 ```
 
 (The Docker `tor/torrc` keeps `SocksPort 0` — the runner targets the Termux
-Tor on the same phone, or use `--direct`/`--both` against a reachable app.)
+Tor on the same phone, or use the CLI `--direct` diagnostic against a reachable app.)
 
 Targets are allowlisted: Tor mode only accepts the onion address from
 `~/.umbra/tor/hostname` (or `UMBRA_ONION_ADDRESS`/`UMBRA_ONION_ADDRESS` env);
@@ -44,11 +44,9 @@ calls `/mod/login`, `/drop`, or room-creation endpoints.
 # Tor mode (your onion service, 5 personas, 10 minutes)
 node tools/session-runner/run.mjs --sessions 5 --scenario mixed --duration 10m
 
-# Direct mode (bypasses Tor — separates app problems from Tor problems)
+# Direct mode is a CLI-only diagnostic (bypasses Tor — separates app problems
+# from Tor problems). The dashboard/control protocol always runs through Tor.
 node tools/session-runner/run.mjs --sessions 3 --scenario mixed --duration 60s --direct
-
-# Both at once (--sessions is the total, split across modes)
-node tools/session-runner/run.mjs --sessions 4 --scenario reconnect-chaos --duration 10m --both
 
 # Ctrl+C any time: leave beacons are sent first, then the log is written.
 ```

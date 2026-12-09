@@ -48,16 +48,19 @@
       </label>
       <p class="danger-note" id="stop-note" hidden>Stopping clears all rooms, unread dead drops and moderator sessions.</p>
       <p class="server-error" id="server-error" hidden></p>
+      <pre class="logs mono error-detail" id="server-error-lines" hidden></pre>
 
       <dl class="facts">
         <div><dt>Onion address</dt><dd><code class="mono onion-text" id="onion-address">—</code> <button class="btn btn-ghost btn-sm" id="copy-onion" type="button">Copy</button></dd></div>
         <div><dt>Uptime</dt><dd class="mono" id="uptime">0:00</dd></div>
         <div><dt>In lobby</dt><dd class="mono" id="present-count">0 here</dd></div>
+        <div><dt>Tor</dt><dd class="mono" id="tor-status">Not running</dd></div>
       </dl>
 
       <div class="row-actions">
         <button class="btn btn-ghost" id="restart-btn" type="button">Restart</button>
         <button class="btn btn-ghost" id="open-umbra-btn" type="button">Open Umbra</button>
+        <button class="btn btn-danger-ghost" id="cleanup-retry-btn" type="button" hidden>Clean up and retry</button>
       </div>
 
       <div class="settings">
@@ -92,13 +95,6 @@
             <option value="until-stop">Until I stop it</option>
           </select>
         </label>
-        <label class="field">Mode
-          <select class="input" id="mode-select">
-            <option value="direct" selected>Direct</option>
-            <option value="tor">Through Tor</option>
-            <option value="both">Both</option>
-          </select>
-        </label>
         <label class="field">Scenario
           <select class="input" id="scenario-select">
             <option value="mixed" selected>mixed</option>
@@ -127,13 +123,21 @@
       <div class="summary-box" id="summary-box" hidden></div>
     </section>
 
-    <section class="card" aria-labelledby="logs-title">
+    <section class="card" id="logs-card" aria-labelledby="logs-title">
       <div class="card-head">
         <h2 id="logs-title">Logs</h2>
+        <label class="field logs-select">Source
+          <select class="input" id="logs-source" aria-label="Log source">
+            <option value="app" selected>App</option>
+            <option value="tor">Tor</option>
+            <option value="runner">Runner</option>
+            <option value="control">Control</option>
+          </select>
+        </label>
         <button class="btn btn-ghost btn-sm" id="refresh-logs-btn" type="button">Refresh</button>
       </div>
       <pre class="logs mono" id="logs" tabindex="0">No logs yet.</pre>
-      <p class="hint">Last 50 lines of Umbra output. Secrets are redacted and this view is read-only.</p>
+      <p class="hint">Last 50 lines, refreshed while this card is visible. App and Tor logs are <code>app.log</code>/<code>tor.log</code> in your Umbra data folder. Secrets are redacted and this view is read-only.</p>
     </section>
   </main>
 </div>

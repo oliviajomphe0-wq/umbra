@@ -4,6 +4,7 @@
 // argument arrays only, from fixed allowlists. Never reads password files
 // beyond the dashboard hash, never touches the Tor hidden-service keys.
 import http from 'node:http';
+import net from 'node:net';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -56,6 +57,12 @@ try {
 }
 
 const RUN_DIR = path.join(UMBRA_HOME, 'run');
+// App/Tor logs live beside the torrc (same files scripts/termux-start.sh
+// writes), NOT in the run dir — the dashboard logs card reads these.
+const APP_LOG_FILE = path.join(UMBRA_HOME, 'app.log');
+const TOR_LOG_FILE = path.join(UMBRA_HOME, 'tor.log');
+const RUNNER_LOG_FILE = path.join(RUN_DIR, 'runner.log');
+const CONTROL_LOG_FILE = path.join(RUN_DIR, 'control.log');
 const PORT = (() => {
   const v = Number(process.env.UMBRA_CONTROL_PORT || 3100);
   return Number.isInteger(v) && v > 0 && v < 65536 ? v : 3100;
@@ -95,7 +102,6 @@ const COOKIE = 'umbra_ctrl';
 
 const PERSONAS = ['random', 'chatty', 'lurker', 'idler', 'tab-hider', 'flaky', 'leaver'];
 const SCENARIOS = ['mixed', 'join-storm', 'slow-bleed', 'reconnect-chaos'];
-const MODES = ['direct', 'tor', 'both'];
 const DURATIONS = [300, 600, 1800, 3600];
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -276,14 +282,69 @@ export function redactLine(line) {
     .replace(/(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{40,}(?![A-Za-z0-9_-]|\.onion)/g, '[redacted]');
 }
 
-function readLastLines(file, count = 50) {
+function readTailText(file, maxBytes = 262144) {
   try {
-    const text = fs.readFileSync(file, 'utf8');
-    const lines = text.split(/\r?\n/).filter((l) => l.length > 0);
-    return lines.slice(-count).map(redactLine);
+    const fd = fs.openSync(file, 'r');
+    try {
+      const { size } = fs.fstatSync(fd);
+      const start = Math.max(0, size - maxBytes);
+      const buf = Buffer.alloc(size - start);
+      fs.readSync(fd, buf, 0, buf.length, start);
+      let text = buf.toString('utf8');
+      if (start > 0) {
+        const nl = text.indexOf('\n');
+        if (nl >= 0) text = text.slice(nl + 1);
+      }
+      return text;
+    } finally {
+      fs.closeSync(fd);
+    }
   } catch {
-    return [];
+    return '';
   }
+}
+
+function readTailLinesRaw(file, maxLines = 400) {
+  return readTailText(file).split(/\r?\n/).filter((l) => l.length > 0).slice(-maxLines);
+}
+
+function readLastLines(file, count = 50) {
+  return readTailLinesRaw(file, count).map(redactLine);
+}
+
+function readLogLines(candidates, count = 50) {
+  for (const file of candidates) {
+    if (!file) continue;
+    try {
+      if (!fs.existsSync(file)) continue;
+      const lines = readLastLines(file, count);
+      if (lines.length) return lines;
+    } catch {
+      /* try the next candidate */
+    }
+  }
+  return [];
+}
+
+function torLogPath() {
+  return fs.existsSync(TOR_LOG_FILE) ? TOR_LOG_FILE : path.join(RUN_DIR, 'tor.log');
+}
+
+const TOR_LOG_PATTERN = /Bootstrapped|\[warn\]|\[err\]|failed|exception|could not|opening |shutting down/i;
+const APP_LOG_PATTERN = /error|EADDR|listen|ready|failed/i;
+
+function lastRelevantLines(file, pattern, count = 3) {
+  const hits = readTailLinesRaw(file, 400).filter((l) => pattern.test(l));
+  return hits.slice(-count).map(redactLine);
+}
+
+function readTorBootstrap() {
+  let pct = null;
+  for (const line of readTailLinesRaw(torLogPath(), 500)) {
+    const m = /Bootstrapped\s+(\d+)%/.exec(line);
+    if (m) pct = Number(m[1]);
+  }
+  return pct;
 }
 
 // ---------------------------------------------------------------------------
@@ -293,11 +354,46 @@ let appPid = null;
 let torPid = null;
 let appChild = null;
 let torChild = null;
-let starting = false;
-let stoppingIntentional = false;
 let serverError = '';
+let serverErrorDetail = [];
 let appStartedAt = 0;
+let intentionalStop = false;
 const restartTimes = [];
+
+// Action lock: start/stop/restart/cleanup are serialized through one promise
+// chain, so two taps (or an auto-restart racing a manual stop) can never
+// overlap. busyOp ('starting' | 'stopping' | null) drives transitional state.
+let actionChain = Promise.resolve();
+let busyOp = null;
+function enqueueAction(op, fn) {
+  const run = actionChain.then(async () => {
+    busyOp = op;
+    try {
+      return await fn();
+    } finally {
+      busyOp = null;
+    }
+  });
+  actionChain = run.then(
+    () => {},
+    () => {},
+  );
+  return run;
+}
+
+// Periodic health probe cache (refreshed every 2s + on demand). The shown
+// state is derived from this and live pid checks, not remembered flags.
+const derived = { health: null, socksOk: false, bootstrap: null, probedAt: 0 };
+const handledExternalDeaths = new Set();
+
+function setServerFailure(message, detailLines = []) {
+  serverError = message;
+  serverErrorDetail = (detailLines || []).filter(Boolean).slice(-3).map(redactLine);
+}
+function clearServerFailure() {
+  serverError = '';
+  serverErrorDetail = [];
+}
 
 const appPidFile = () => path.join(RUN_DIR, 'umbra-app.pid');
 const torPidFile = () => path.join(RUN_DIR, 'umbra-tor.pid');
@@ -357,24 +453,56 @@ function adoptStalePids() {
     }
     assign(pid);
   };
-  consider(appPidFile(), 'server/index.js', (pid) => { appPid = pid; appStartedAt = Date.now(); });
-  consider(torPidFile(), 'tor', (pid) => { torPid = pid; });
+  if (!pidAlive(appPid)) {
+    consider(appPidFile(), 'server/index.js', (pid) => { appPid = pid; if (!appStartedAt) appStartedAt = Date.now(); });
+  }
+  if (!pidAlive(torPid)) {
+    consider(torPidFile(), 'tor', (pid) => { torPid = pid; });
+  }
 }
 
-function parseTorrcHiddenDir() {
+function parseTorrcValue(key) {
   try {
     const text = fs.readFileSync(TORRC, 'utf8');
-    const line = text.split(/\r?\n/).find((l) => /^\s*HiddenServiceDir\s+/.test(l));
+    const line = text.split(/\r?\n/).find((l) => new RegExp(`^\\s*${key}\\s+`).test(l));
     if (!line) return null;
-    const raw = line.trim().split(/\s+/)[1];
-    let dirPath = raw;
-    if (dirPath === '$HOME') dirPath = os.homedir();
-    else if (dirPath.startsWith('$HOME/')) dirPath = path.join(os.homedir(), dirPath.slice('$HOME/'.length));
-    else dirPath = expandHomePrefix(dirPath);
-    return path.isAbsolute(dirPath) ? path.resolve(dirPath) : null;
+    return line.trim().split(/\s+/).slice(1).join(' ');
   } catch {
     return null;
   }
+}
+
+function expandTorrcPath(raw) {
+  let p = String(raw || '').trim().split(/\s+/)[0];
+  if (p === '$HOME') return os.homedir();
+  if (p.startsWith('$HOME/')) p = path.join(os.homedir(), p.slice('$HOME/'.length));
+  else p = expandHomePrefix(p);
+  return path.isAbsolute(p) ? path.resolve(p) : null;
+}
+
+function parseTorrcHiddenDir() {
+  const raw = parseTorrcValue('HiddenServiceDir');
+  return raw ? expandTorrcPath(raw) : null;
+}
+
+function parseTorrcDataDir() {
+  const raw = parseTorrcValue('DataDirectory');
+  return (raw && expandTorrcPath(raw)) || path.join(UMBRA_HOME, 'tor-data');
+}
+
+function parseTorrcSocksPort() {
+  const raw = parseTorrcValue('SocksPort');
+  if (!raw) return { host: '127.0.0.1', port: 9050 };
+  const v = raw.trim().split(/\s+/)[0];
+  const idx = v.lastIndexOf(':');
+  if (idx > 0) {
+    const port = Number(v.slice(idx + 1));
+    const host = v.slice(0, idx).replace(/^\[|\]$/g, '') || '127.0.0.1';
+    if (Number.isInteger(port) && port > 0 && port < 65536) return { host, port };
+  }
+  const port = Number(v);
+  if (Number.isInteger(port) && port > 0 && port < 65536) return { host: '127.0.0.1', port };
+  return { host: '127.0.0.1', port: 9050 };
 }
 
 function readOnionAddress() {
@@ -400,9 +528,184 @@ async function fetchHealth() {
   }
 }
 
+function portAccepts(host, port, timeoutMs = 400) {
+  return new Promise((resolve) => {
+    if (!port) return resolve(false);
+    let settled = false;
+    const sock = net.connect({ host: host || '127.0.0.1', port });
+    const done = (v) => {
+      if (settled) return;
+      settled = true;
+      try { sock.destroy(); } catch { /* ignore */ }
+      resolve(v);
+    };
+    sock.setTimeout(timeoutMs);
+    sock.once('connect', () => done(true));
+    sock.once('timeout', () => done(false));
+    sock.once('error', () => done(false));
+  });
+}
+
+// Find the pid listening on a loopback port via /proc (Linux/Android, same
+// uid). Returns null when unavailable or nothing matches.
+function findPidByPort(port) {
+  try {
+    const inodes = new Set();
+    for (const file of ['/proc/net/tcp', '/proc/net/tcp6']) {
+      let text;
+      try { text = fs.readFileSync(file, 'utf8'); } catch { continue; }
+      for (const line of text.split('\n').slice(1)) {
+        const cols = line.trim().split(/\s+/);
+        if (cols.length < 10) continue;
+        const p = parseInt((cols[1] || '').split(':')[1] || '', 16);
+        if (cols[3] === '0A' && p === port && cols[9] && cols[9] !== '0') inodes.add(cols[9]);
+      }
+    }
+    if (!inodes.size) return null;
+    for (const name of fs.readdirSync('/proc')) {
+      if (!/^\d+$/.test(name)) continue;
+      const fdDir = `/proc/${name}/fd`;
+      let fds;
+      try { fds = fs.readdirSync(fdDir); } catch { continue; }
+      for (const fd of fds) {
+        try {
+          const link = fs.readlinkSync(path.join(fdDir, fd));
+          const m = /^socket:\[(\d+)\]$/.exec(link);
+          if (m && inodes.has(m[1])) return Number(name);
+        } catch { /* raced exit */ }
+      }
+    }
+  } catch { /* /proc unavailable */ }
+  return null;
+}
+
+// Fallback when /proc/net/tcp is unreadable (proot/Android): find our app/tor
+// by scanning /proc cmdlines (and environ ports for the app).
+function readEnviron(pid) {
+  try {
+    return fs.readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0');
+  } catch {
+    return [];
+  }
+}
+
+function findProcessPid(kind) {
+  try {
+    for (const name of fs.readdirSync('/proc')) {
+      if (!/^\d+$/.test(name)) continue;
+      const pid = Number(name);
+      if (pid === process.pid) continue;
+      const cmd = readCmdline(pid);
+      if (!cmd) continue;
+      if (kind === 'app') {
+        if (!cmd.includes('server/index.js')) continue;
+        const env = readEnviron(pid);
+        const entry = (k) => (env.find((e) => e.startsWith(`${k}=`)) || '').slice(k.length + 1);
+        if (entry('PORT') === String(APP_PORT) || entry('HEALTH_PORT') === String(APP_HEALTH_PORT)) return pid;
+        if (!env.length) return pid; // health already proved it is our app
+      } else {
+        if (!cmd.includes('tor')) continue;
+        if (cmd.includes(TORRC) || /(^|\s)tor(\s|$)/.test(cmd)) return pid;
+      }
+    }
+  } catch { /* /proc unavailable */ }
+  return null;
+}
+
+async function torReadyNow() {
+  const bootstrap = readTorBootstrap();
+  derived.bootstrap = bootstrap;
+  if (bootstrap !== null && bootstrap >= 100) return true;
+  const socks = parseTorrcSocksPort();
+  return portAccepts(socks.host, socks.port, 300);
+}
+
+async function busyPorts() {
+  const socks = parseTorrcSocksPort();
+  const checks = [
+    { label: 'app', host: '127.0.0.1', port: APP_PORT },
+    { label: 'app health', host: '127.0.0.1', port: APP_HEALTH_PORT },
+    { label: 'Tor SOCKS', host: socks.host, port: socks.port },
+  ];
+  const busy = [];
+  for (const c of checks) {
+    if (await portAccepts(c.host, c.port, 300)) busy.push(c);
+  }
+  return busy;
+}
+
+async function waitPidGone(pid, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!pidAlive(pid)) return true;
+    await sleep(100);
+  }
+  return !pidAlive(pid);
+}
+
+// Deterministic stop for one pid: SIGTERM, poll up to 10s until actually
+// gone, SIGKILL only if still alive, then poll again.
+async function stopPidDeterministic(pid) {
+  if (!pid || !pidAlive(pid)) return true;
+  try { process.kill(pid, 'SIGTERM'); } catch { /* already gone */ }
+  if (await waitPidGone(pid, 10_000)) return true;
+  try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ }
+  return waitPidGone(pid, 5_000);
+}
+
+// Remove Tor's DataDirectory lock only when its recorded owner is dead.
+// The hidden-service key directory is never touched (guarded explicitly).
+function removeStaleTorLock() {
+  try {
+    const dataDir = path.resolve(parseTorrcDataDir());
+    const hiddenDir = parseTorrcHiddenDir();
+    if (hiddenDir) {
+      const hid = path.resolve(hiddenDir);
+      if (dataDir === hid || dataDir.startsWith(hid + path.sep)) return false;
+    }
+    const lock = path.join(dataDir, 'lock');
+    if (!fs.existsSync(lock)) return false;
+    let owner = null;
+    try {
+      owner = Number((fs.readFileSync(lock, 'utf8').trim().split(/\s+/)[0] || ''));
+    } catch { /* unreadable lock counts as stale once tor itself is gone */ }
+    if (Number.isInteger(owner) && owner > 0 && pidAlive(owner)) return false;
+    fs.unlinkSync(lock);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function tryConsumeRestartSlot() {
+  const cutoff = Date.now() - 10 * 60 * 1000;
+  while (restartTimes.length && restartTimes[0] < cutoff) restartTimes.shift();
+  if (restartTimes.length >= 3) return false;
+  restartTimes.push(Date.now());
+  return true;
+}
+
+function handleUnexpectedExit(kind) {
+  if (intentionalStop || busyOp === 'stopping') return;
+  if (settings.autoRestart && tryConsumeRestartSlot()) {
+    clearServerFailure();
+    setTimeout(() => {
+      enqueueAction('starting', () => performStartInternal()).catch(() => {});
+    }, 1500).unref?.();
+    return;
+  }
+  setServerFailure(
+    kind === 'app'
+      ? 'Umbra stopped unexpectedly. Turn it off and on again; if it keeps happening, check the logs below.'
+      : 'Tor stopped unexpectedly. Turn Umbra off and on again; if it keeps happening, check the logs below.',
+    lastRelevantLines(kind === 'app' ? APP_LOG_FILE : torLogPath(), kind === 'app' ? APP_LOG_PATTERN : TOR_LOG_PATTERN),
+  );
+}
+
 function spawnLogged(kind, command, args, env) {
   fs.mkdirSync(RUN_DIR, { recursive: true });
-  const logPath = path.join(RUN_DIR, kind === 'app' ? 'umbra.log' : 'tor.log');
+  fs.mkdirSync(UMBRA_HOME, { recursive: true });
+  const logPath = kind === 'app' ? APP_LOG_FILE : TOR_LOG_FILE;
   const fd = fs.openSync(logPath, 'a');
   const child = spawn(command, args, {
     cwd: REPO_ROOT,
@@ -412,11 +715,11 @@ function spawnLogged(kind, command, args, env) {
   try { fs.closeSync(fd); } catch { /* child owns it now */ }
   child.on('error', (err) => {
     if (err && err.code === 'ENOENT') {
-      serverError =
+      setServerFailure(
         kind === 'tor'
           ? 'Tor was not found on this device. Run the one-time setup in Termux, then try again.'
-          : 'Umbra could not start because a required program is missing. Run the one-time setup, then try again.';
-      starting = false;
+          : 'Umbra could not start because a required program is missing. Run the one-time setup, then try again.',
+      );
     }
     onChildExit(kind, child.pid, 1, null);
   });
@@ -426,37 +729,20 @@ function spawnLogged(kind, command, args, env) {
 
 function onChildExit(kind, pid, code, signal) {
   if (kind === 'app') {
-    if (appPid === pid) { appPid = null; appChild = null; }
+    if (appPid === pid) { appPid = null; appChild = null; appStartedAt = 0; }
     clearPidFile(appPidFile(), pid);
   } else {
     if (torPid === pid) { torPid = null; torChild = null; }
     clearPidFile(torPidFile(), pid);
   }
-  if (stoppingIntentional) return;
+  if (intentionalStop || busyOp === 'stopping') return;
   const crashed = code !== 0 || Boolean(signal);
   const otherAlive = kind === 'app' ? pidAlive(torPid) : pidAlive(appPid);
   if (!crashed && !otherAlive) {
-    serverError = '';
+    clearServerFailure();
     return;
   }
-  if (settings.autoRestart) {
-    const cutoff = Date.now() - 10 * 60 * 1000;
-    while (restartTimes.length && restartTimes[0] < cutoff) restartTimes.shift();
-    if (restartTimes.length < 3) {
-      restartTimes.push(Date.now());
-      serverError = '';
-      starting = true;
-      setTimeout(() => {
-        starting = false;
-        startUmbra().catch(() => {});
-      }, 1500).unref?.();
-      return;
-    }
-  }
-  starting = false;
-  serverError = kind === 'app'
-    ? 'Umbra stopped unexpectedly. Turn it off and on again; if it keeps happening, check the logs below.'
-    : 'Tor stopped unexpectedly. Turn Umbra off and on again; if it keeps happening, check the logs below.';
+  handleUnexpectedExit(kind);
 }
 
 function spawnApp() {
@@ -471,7 +757,7 @@ function spawnApp() {
     ONION_HOSTNAME_FILE: path.join(parseTorrcHiddenDir() || path.join(UMBRA_HOME, 'tor'), 'hostname'),
     UMBRA_MOD_PASSWORD_FILE: MOD_PASSWORD_FILE,
     UMBRA_ADMIN_PASSWORD_FILE: ADMIN_PASSWORD_FILE,
-    UMBRA_MOD_CLEAR_FILE: resolveConfiguredPath(process.env.UMBRA_MOD_CLEAR_FILE, MOD_CLEAR_FILE),
+    UMBRA_MOD_CLEAR_FILE: MOD_CLEAR_FILE,
   };
   appChild = spawnLogged('app', process.execPath, [path.join(REPO_ROOT, 'server', 'index.js')], env);
   appPid = appChild.pid;
@@ -486,76 +772,214 @@ function spawnTor() {
   writePidFile(torPidFile(), torPid);
 }
 
-async function startUmbra() {
-  if (starting) return getState();
-  if (appPid && torPid && pidAlive(appPid) && pidAlive(torPid)) return getState();
+// Adopt processes left by an earlier supervisor/run via pid files, then via
+// health + listening-port discovery. Never kills anything here.
+async function discoverOrphans(healthHint) {
+  if (!pidAlive(appPid)) {
+    const health = healthHint !== undefined ? healthHint : await fetchHealth().catch(() => null);
+    if (health?.ok) {
+      const pid =
+        findPidByPort(APP_PORT) || findPidByPort(APP_HEALTH_PORT) || findProcessPid('app');
+      if (pid && pidAlive(pid)) {
+        appPid = pid;
+        if (!appStartedAt) appStartedAt = Date.now();
+        writePidFile(appPidFile(), pid);
+        console.log(`[umbra-control] adopted already-running Umbra app (pid ${pid})`);
+      }
+    }
+  }
+  if (!pidAlive(torPid)) {
+    const socks = parseTorrcSocksPort();
+    if (await portAccepts(socks.host, socks.port, 300)) {
+      derived.socksOk = true;
+      const pid = findPidByPort(socks.port) || findProcessPid('tor');
+      if (pid && pidAlive(pid)) {
+        const cmd = readCmdline(pid);
+        if (!cmd || cmd.includes('tor')) {
+          torPid = pid;
+          writePidFile(torPidFile(), pid);
+          console.log(`[umbra-control] adopted already-running Tor (pid ${pid})`);
+        }
+      }
+    }
+  }
+}
+
+// Periodic reconciliation: refresh derived health, adopt orphans, clean
+// stale pid files, and notice adopted processes dying (no child handler).
+async function probeNow() {
+  derived.health = await fetchHealth().catch(() => null);
+  derived.bootstrap = readTorBootstrap();
+  const socks = parseTorrcSocksPort();
+  derived.socksOk = await portAccepts(socks.host, socks.port, 300);
+  derived.probedAt = Date.now();
+  if (busyOp) return;
+  adoptStalePids();
+  await discoverOrphans(derived.health);
+  if (appPid && !pidAlive(appPid) && !handledExternalDeaths.has(appPid)) {
+    handledExternalDeaths.add(appPid);
+    clearPidFile(appPidFile(), appPid);
+    appPid = null;
+    appStartedAt = 0;
+    handleUnexpectedExit('app');
+  }
+  if (torPid && !pidAlive(torPid) && !derived.socksOk && !handledExternalDeaths.has(-torPid)) {
+    handledExternalDeaths.add(-torPid);
+    clearPidFile(torPidFile(), torPid);
+    torPid = null;
+    handleUnexpectedExit('tor');
+  }
+}
+
+async function performStopInternal({ preserveError = false } = {}) {
+  intentionalStop = true;
+  try {
+    await stopRunnerInternal().catch(() => {});
+    adoptStalePids();
+    if (appPid) await stopPidDeterministic(appPid);
+    if (torPid) await stopPidDeterministic(torPid);
+    appPid = null;
+    torPid = null;
+    appChild = null;
+    torChild = null;
+    appStartedAt = 0;
+    removeStaleTorLock();
+    try { fs.unlinkSync(appPidFile()); } catch { /* ignore */ }
+    try { fs.unlinkSync(torPidFile()); } catch { /* ignore */ }
+    const busy = await busyPorts();
+    if (busy.length) {
+      setServerFailure(
+        `Umbra stopped, but something is still using the ${busy.map((b) => b.label).join(' and ')} port. Tap “Clean up and retry” below, or close that program, then try again.`,
+        [
+          ...lastRelevantLines(torLogPath(), TOR_LOG_PATTERN),
+          ...lastRelevantLines(APP_LOG_FILE, APP_LOG_PATTERN, 1),
+        ],
+      );
+    } else if (!preserveError) {
+      clearServerFailure();
+    }
+    return await getState();
+  } finally {
+    intentionalStop = false;
+  }
+}
+
+async function performStartInternal() {
   if (!fs.existsSync(TORRC)) {
-    serverError = 'Umbra could not start because Tor is not set up yet. Run the one-time setup in Termux (bash scripts/termux-setup.sh), then try again.';
+    setServerFailure(
+      'Umbra could not start because Tor is not set up yet. Run the one-time setup in Termux (bash scripts/termux-setup.sh), then try again.',
+      [`Tor config missing (expected at ${TORRC})`],
+    );
     return getState();
   }
-  starting = true;
-  stoppingIntentional = false;
-  serverError = '';
+  adoptStalePids();
+  await discoverOrphans();
+  const health0 = await fetchHealth().catch(() => null);
+  if (pidAlive(appPid) && pidAlive(torPid) && health0?.ok && readOnionAddress() && (await torReadyNow())) {
+    clearServerFailure();
+    return getState();
+  }
+  if (pidAlive(appPid) || pidAlive(torPid)) {
+    // Partial or unhealthy leftovers: stop deterministically before starting.
+    const stopped = await performStopInternal();
+    if (stopped.server.state === 'error') return stopped;
+  } else {
+    const busy = await busyPorts();
+    if (busy.length) {
+      setServerFailure(
+        `Umbra could not start because something else is already using the ${busy.map((b) => b.label).join(' and ')} port. Close that program, or tap “Clean up and retry” below.`,
+        [...lastRelevantLines(torLogPath(), TOR_LOG_PATTERN)],
+      );
+      return getState();
+    }
+    removeStaleTorLock();
+  }
+  clearServerFailure();
+  intentionalStop = false;
   try {
-    adoptStalePids();
     spawnTor();
     spawnApp();
   } catch (err) {
-    serverError = String(err?.message || err);
-    starting = false;
+    const msg = 'Umbra could not start. Check the logs below, then try the switch again.';
+    const detail = [String(err?.message || err)];
+    await performStopInternal({ preserveError: true }).catch(() => {});
+    setServerFailure(msg, detail);
     return getState();
   }
   const deadline = Date.now() + 120_000;
+  let ok = false;
+  let appDied = !pidAlive(appPid);
+  let torDied = !pidAlive(torPid);
   while (Date.now() < deadline) {
-    if (!pidAlive(appPid) || !pidAlive(torPid)) break;
-    const health = await fetchHealth();
-    if (health?.ok && readOnionAddress()) break;
-    await sleep(1000);
+    if (!pidAlive(appPid)) { appDied = true; break; }
+    if (!pidAlive(torPid)) { torDied = true; break; }
+    const health = await fetchHealth().catch(() => null);
+    if (health?.ok) derived.health = health;
+    if (health?.ok && readOnionAddress() && (await torReadyNow())) { ok = true; break; }
+    await sleep(500);
   }
-  starting = false;
-  if (!pidAlive(appPid) || !pidAlive(torPid)) {
-    if (!serverError) serverError = 'Umbra stopped while starting. Check the logs below, then try again.';
-  } else if (!(await fetchHealth())?.ok) {
-    serverError = 'Umbra did not come online in time. Check the logs below, then try the switch again.';
+  if (ok) {
+    clearServerFailure();
+    return getState();
   }
-  return getState();
-}
-
-async function signalPid(pid, signal) {
-  if (!pid) return;
-  try {
-    process.kill(pid, signal);
-  } catch {
-    /* already gone */
-  }
-}
-
-async function stopUmbra() {
-  stoppingIntentional = true;
-  starting = false;
-  const pids = [appPid, torPid].filter(Boolean);
-  for (const pid of pids) await signalPid(pid, 'SIGTERM');
-  const deadline = Date.now() + 5000;
-  while (Date.now() < deadline && pids.some((p) => pidAlive(p))) {
-    await sleep(200);
-  }
-  for (const pid of pids) {
-    if (pidAlive(pid)) await signalPid(pid, 'SIGKILL');
-  }
-  appPid = null;
-  torPid = null;
-  appChild = null;
-  torChild = null;
-  serverError = '';
-  stoppingIntentional = false;
+  const detail = [
+    ...lastRelevantLines(torLogPath(), TOR_LOG_PATTERN),
+    ...lastRelevantLines(APP_LOG_FILE, APP_LOG_PATTERN, 2),
+  ];
+  const msg = torDied
+    ? 'Tor stopped while starting. The last Tor log lines are shown below — fix that, then try the switch again.'
+    : appDied
+      ? 'Umbra stopped while starting. The last log lines are shown below, then try the switch again.'
+      : 'Umbra did not come online in time (Tor may still be connecting). The last log lines are shown below — try again in a moment.';
+  // Clean up the partial start deterministically, then keep the failure shown.
+  intentionalStop = true;
+  if (appPid) await stopPidDeterministic(appPid);
+  if (torPid) await stopPidDeterministic(torPid);
+  appPid = null; torPid = null; appChild = null; torChild = null; appStartedAt = 0;
+  removeStaleTorLock();
   try { fs.unlinkSync(appPidFile()); } catch { /* ignore */ }
   try { fs.unlinkSync(torPidFile()); } catch { /* ignore */ }
+  intentionalStop = false;
+  setServerFailure(msg, detail);
   return getState();
 }
 
-async function restartUmbra() {
-  await stopUmbra();
-  return startUmbra();
+async function performRestartInternal() {
+  const stopped = await performStopInternal();
+  if ((await busyPorts()).length) return stopped;
+  return performStartInternal();
+}
+
+// One-tap recovery: stop everything (incl. port owners that look like our
+// tor/app), remove a stale Tor lock, verify ports are free, then start.
+async function performCleanupRetryInternal() {
+  adoptStalePids();
+  await discoverOrphans();
+  await performStopInternal();
+  let busy = await busyPorts();
+  if (busy.length) {
+    for (const b of busy) {
+      const pid = findPidByPort(b.port) || findProcessPid(b.label === 'Tor SOCKS' ? 'tor' : 'app');
+      if (!pid || !pidAlive(pid)) continue;
+      const cmd = readCmdline(pid);
+      const ours =
+        cmd.includes('server/index.js') || /(^|\s)tor(\s|$)/.test(cmd) || cmd.startsWith('tor ');
+      if (ours) await stopPidDeterministic(pid);
+    }
+    removeStaleTorLock();
+    try { fs.unlinkSync(appPidFile()); } catch { /* ignore */ }
+    try { fs.unlinkSync(torPidFile()); } catch { /* ignore */ }
+    busy = await busyPorts();
+  }
+  if (busy.length) {
+    setServerFailure(
+      `Cleanup could not free the ${busy.map((b) => b.label).join(' and ')} port because another program is using it. Close that program, then tap retry again.`,
+      [...lastRelevantLines(torLogPath(), TOR_LOG_PATTERN)],
+    );
+    return getState();
+  }
+  clearServerFailure();
+  return performStartInternal();
 }
 
 function applyWakeLock() {
@@ -584,10 +1008,18 @@ const runner = {
 };
 
 export function validateRunnerStart(body) {
-  if (!body || typeof body !== 'object') throw Object.assign(new Error('invalid body'), { status: 400 });
-  const { sessions, scenario, mode, durationSec } = body;
+  // No "mode" anywhere in the dashboard/API: sessions always run through Tor
+  // to this instance's own onion address.
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    throw Object.assign(new Error('invalid body'), { status: 400 });
+  }
+  for (const key of Object.keys(body)) {
+    if (!['sessions', 'scenario', 'durationSec'].includes(key)) {
+      throw Object.assign(new Error(`invalid field: ${key}`), { status: 400 });
+    }
+  }
+  const { sessions, scenario, durationSec } = body;
   if (!SCENARIOS.includes(scenario)) throw Object.assign(new Error('invalid scenario'), { status: 400 });
-  if (!MODES.includes(mode)) throw Object.assign(new Error('invalid mode'), { status: 400 });
   const durationOk =
     durationSec === null || durationSec === 'until-stop' || DURATIONS.includes(Number(durationSec));
   if (!durationOk) throw Object.assign(new Error('invalid duration'), { status: 400 });
@@ -596,7 +1028,14 @@ export function validateRunnerStart(body) {
   }
   const enabled = [];
   sessions.forEach((slot, i) => {
-    if (!slot || typeof slot !== 'object') throw Object.assign(new Error('invalid session slot'), { status: 400 });
+    if (!slot || typeof slot !== 'object' || Array.isArray(slot)) {
+      throw Object.assign(new Error('invalid session slot'), { status: 400 });
+    }
+    for (const key of Object.keys(slot)) {
+      if (!['enabled', 'persona'].includes(key)) {
+        throw Object.assign(new Error(`invalid session field: ${key}`), { status: 400 });
+      }
+    }
     if (slot.enabled === false) return;
     const persona = slot.persona || 'random';
     if (!PERSONAS.includes(persona)) throw Object.assign(new Error('invalid persona'), { status: 400 });
@@ -607,7 +1046,6 @@ export function validateRunnerStart(body) {
   }
   return {
     scenario,
-    mode,
     durationSec: durationSec === null || durationSec === 'until-stop' ? null : Number(durationSec),
     enabled,
   };
@@ -640,7 +1078,7 @@ function handleRunnerLine(line) {
   }
 }
 
-function stopRunner() {
+async function stopRunnerInternal() {
   if (runner.timer) {
     clearTimeout(runner.timer);
     runner.timer = null;
@@ -648,37 +1086,50 @@ function stopRunner() {
   const child = runner.child;
   if (!child) return;
   runnerSend({ type: 'stop-all' });
-  setTimeout(() => {
+  runner.child = null;
+  const exited = new Promise((r) => {
+    if (child.exitCode !== null) r();
+    else child.once('exit', () => r());
+  });
+  await Promise.race([exited, sleep(5000)]);
+  if (child.exitCode === null) {
     try { child.kill('SIGTERM'); } catch { /* ignore */ }
-  }, 3000).unref?.();
-  setTimeout(() => {
+    await Promise.race([exited, sleep(3000)]);
+  }
+  if (child.exitCode === null) {
     try { child.kill('SIGKILL'); } catch { /* ignore */ }
-  }, 6000).unref?.();
+    await Promise.race([exited, sleep(2000)]);
+  }
 }
 
-function startRunner(payload) {
+async function startRunner(payload) {
   const valid = validateRunnerStart(payload);
   if (runner.child) throw Object.assign(new Error('a test is already running'), { status: 409 });
+  // Tests run through Tor to our own onion, so Tor must actually be ready —
+  // not just the app. Checked fresh here even though the UI disables itself.
+  const health = await fetchHealth().catch(() => null);
+  const onionNow = readOnionAddress();
+  if (!health?.ok || !onionNow || !(await torReadyNow())) {
+    throw Object.assign(
+      new Error('Umbra is not online yet — Tor needs to be ready before a test can run. Use the Server switch first.'),
+      { status: 409 },
+    );
+  }
 
+  const socksEndpoint = parseTorrcSocksPort();
   const args = [
     path.join(REPO_ROOT, 'tools', 'session-runner', 'run.mjs'),
     '--control',
     '--scenario', valid.scenario,
     '--time-scale', '1',
+    '--socks', `${socksEndpoint.host}:${socksEndpoint.port}`,
   ];
-  if (valid.mode === 'direct') args.push('--direct');
-  if (valid.mode === 'both') args.push('--both');
-  if (valid.mode === 'direct' || valid.mode === 'both') {
-    args.push('--target', `http://127.0.0.1:${APP_PORT}`);
-  }
-
-  const onionNow = readOnionAddress();
   const child = spawn(process.execPath, args, {
     cwd: REPO_ROOT,
     env: {
       ...process.env,
       UMBRA_HOME,
-      ...(onionNow ? { UMBRA_ONION_ADDRESS: onionNow } : {}),
+      UMBRA_ONION_ADDRESS: onionNow,
     },
     stdio: ['pipe', 'pipe', 'pipe'],
   });
@@ -699,28 +1150,40 @@ function startRunner(payload) {
       if (line) handleRunnerLine(line);
     }
   });
-  child.stderr.on('data', () => {});
+  // Runner diagnostics go to runner.log (shown in the dashboard Logs card).
+  let runnerLogFd = null;
+  try {
+    fs.mkdirSync(RUN_DIR, { recursive: true });
+    runnerLogFd = fs.openSync(RUNNER_LOG_FILE, 'a');
+  } catch { /* fall back to discarding */ }
+  child.stderr.on('data', (chunk) => {
+    if (runnerLogFd !== null) {
+      try { fs.writeSync(runnerLogFd, chunk); } catch { /* ignore */ }
+    }
+  });
   child.on('exit', () => {
     if (runner.child === child) runner.child = null;
+    if (runnerLogFd !== null) {
+      try { fs.closeSync(runnerLogFd); } catch { /* ignore */ }
+    }
     if (runner.timer) {
       clearTimeout(runner.timer);
       runner.timer = null;
     }
   });
 
-  const torCount = valid.mode === 'both' ? Math.ceil(valid.enabled.length / 2) : 0;
-  valid.enabled.forEach((slot, i) => {
-    const mode = valid.mode === 'both' ? (i < torCount ? 'tor' : 'direct') : valid.mode;
+  valid.enabled.forEach((slot) => {
     runnerSend({
       type: 'start-session',
       id: `s${slot.slot}`,
       persona: slot.persona === 'random' ? undefined : slot.persona,
-      mode,
     });
   });
 
   if (valid.durationSec !== null) {
-    runner.timer = setTimeout(() => stopRunner(), valid.durationSec * 1000);
+    runner.timer = setTimeout(() => {
+      stopRunnerInternal().catch(() => {});
+    }, valid.durationSec * 1000);
     runner.timer.unref?.();
   }
   return valid;
@@ -732,22 +1195,44 @@ function startRunner(payload) {
 async function getState() {
   const health = await fetchHealth().catch(() => null);
   const onion = readOnionAddress();
-  let serverState = 'stopped';
-  if (stoppingIntentional) serverState = 'stopping';
-  else if (starting) serverState = 'starting';
-  else if (serverError) serverState = 'error';
-  else if (appPid || torPid) serverState = health?.ok ? 'online' : 'starting';
-  else if (health?.ok) serverState = 'online';
+  // Tor readiness: bootstrapped from tor.log, or its SOCKS port answering.
+  const bootstrap = readTorBootstrap();
+  derived.bootstrap = bootstrap;
+  const socksFresh = derived.probedAt && Date.now() - derived.probedAt < 10_000;
+  const socksOk = socksFresh ? derived.socksOk === true : false;
+  const torReady = (bootstrap !== null && bootstrap >= 100) || socksOk;
+  const appAlive = pidAlive(appPid);
+  const torAlive = pidAlive(torPid) || socksOk;
+  const readyNow = Boolean(health?.ok && onion && torReady && torAlive);
 
+  // Derived state: transitional busy ops, then reality (health + pids + tor
+  // bootstrap), then the last failure, then stopped.
+  let serverState;
+  if (busyOp === 'stopping') serverState = 'stopping';
+  else if (readyNow) serverState = 'online';
+  else if (busyOp === 'starting') serverState = 'starting';
+  else if (torAlive && (appAlive || health?.ok)) serverState = 'starting'; // tor still connecting
+  else if (appAlive || torAlive || health?.ok) serverState = serverError ? 'error' : 'starting';
+  else if (serverError) serverState = 'error';
+  else serverState = 'stopped';
+
+  const appLines = readLogLines([APP_LOG_FILE, path.join(RUN_DIR, 'umbra.log')], 50);
   return {
     ok: true,
     server: {
       state: serverState,
       error: serverError || null,
+      errorLines: serverErrorDetail,
       onion: onion ? `http://${onion}` : null,
       uptimeSec: appStartedAt && serverState === 'online' ? Math.floor((Date.now() - appStartedAt) / 1000) : 0,
       presentHere: health?.presence?.here ?? 0,
       presentAway: health?.presence?.away ?? 0,
+      tor: {
+        running: torAlive,
+        ready: torReady,
+        bootstrapPercent: bootstrap,
+        socksOk,
+      },
     },
     settings,
     runner: {
@@ -759,8 +1244,11 @@ async function getState() {
       lastError: runner.lastError || null,
     },
     logs: {
-      umbra: readLastLines(path.join(RUN_DIR, 'umbra.log'), 50),
-      tor: readLastLines(path.join(RUN_DIR, 'tor.log'), 50),
+      app: appLines,
+      umbra: appLines,
+      tor: readLogLines([TOR_LOG_FILE, path.join(RUN_DIR, 'tor.log')], 50),
+      runner: readLogLines([RUNNER_LOG_FILE], 50),
+      control: readLogLines([CONTROL_LOG_FILE], 50),
     },
     configured: dashboardRecord() !== null || fs.existsSync(DASHBOARD_PASSWORD_FILE),
   };
@@ -949,27 +1437,32 @@ const server = http.createServer(async (req, res) => {
           saveSettings();
           applyWakeLock();
           if (settings.autoStartUmbra && !appPid && !torPid) {
-            startUmbra().catch(() => {});
+            enqueueAction('starting', () => performStartInternal()).catch(() => {});
           }
           return sendJson(res, 200, { ok: true, settings });
         }
 
         if (pathname === '/api/server/start') {
-          startUmbra().catch(() => {});
+          enqueueAction('starting', () => performStartInternal()).catch(() => {});
           return sendJson(res, 202, { ok: true, state: 'starting' });
         }
         if (pathname === '/api/server/stop') {
-          await stopUmbra();
-          return sendJson(res, 200, { ok: true, state: 'stopped' });
+          await enqueueAction('stopping', () => performStopInternal());
+          const stoppedState = await getState();
+          return sendJson(res, 200, { ok: true, state: stoppedState.server.state });
         }
         if (pathname === '/api/server/restart') {
-          restartUmbra().catch(() => {});
+          enqueueAction('starting', () => performRestartInternal()).catch(() => {});
+          return sendJson(res, 202, { ok: true, state: 'starting' });
+        }
+        if (pathname === '/api/server/cleanup-retry') {
+          enqueueAction('starting', () => performCleanupRetryInternal()).catch(() => {});
           return sendJson(res, 202, { ok: true, state: 'starting' });
         }
 
         if (pathname === '/api/runner/start') {
           try {
-            const valid = startRunner(body);
+            const valid = await startRunner(body);
             return sendJson(res, 200, { ok: true, ...valid });
           } catch (err) {
             return sendJson(res, err.status || 400, { ok: false, error: String(err.message || err) });
@@ -990,7 +1483,7 @@ const server = http.createServer(async (req, res) => {
           if (!runner.child) return sendJson(res, 409, { ok: false, error: 'no test running' });
           const sent =
             action === 'open'
-              ? runnerSend({ type: 'start-session', id, persona: persona === 'random' ? undefined : persona, mode: body.mode })
+              ? runnerSend({ type: 'start-session', id, persona: persona === 'random' ? undefined : persona })
               : action === 'close'
                 ? runnerSend({ type: 'stop-session', id })
                 : runnerSend({ type: 'set-persona', id, persona });
@@ -999,7 +1492,7 @@ const server = http.createServer(async (req, res) => {
         }
 
         if (pathname === '/api/runner/stop') {
-          stopRunner();
+          await stopRunnerInternal();
           return sendJson(res, 200, { ok: true });
         }
 
@@ -1031,8 +1524,12 @@ try {
 adoptStalePids();
 saveSettings();
 if (settings.keepAwake) applyWakeLock();
+probeNow().catch(() => {});
+setInterval(() => {
+  probeNow().catch(() => {});
+}, 2000).unref?.();
 if (settings.autoStartUmbra) {
-  startUmbra().catch(() => {});
+  enqueueAction('starting', () => performStartInternal()).catch(() => {});
 }
 setInterval(() => {
   const cutoff = Date.now() - SESSION_TTL_MS;
@@ -1048,6 +1545,11 @@ console.log(`[umbra-control] mod password hash: ${MOD_PASSWORD_FILE}`);
 console.log(`[umbra-control] admin password hash: ${ADMIN_PASSWORD_FILE}`);
 console.log(`[umbra-control] run dir: ${RUN_DIR}`);
 console.log(`[umbra-control] settings: ${path.join(RUN_DIR, 'control-settings.json')}`);
+console.log(`[umbra-control] app log: ${APP_LOG_FILE}`);
+console.log(`[umbra-control] tor log: ${TOR_LOG_FILE}`);
+console.log(`[umbra-control] tor data dir: ${parseTorrcDataDir()}`);
+console.log(`[umbra-control] runner log: ${RUNNER_LOG_FILE}`);
+console.log(`[umbra-control] control log: ${CONTROL_LOG_FILE}`);
 const strayDir = path.join(UMBRA_HOME, '.umbra');
 if (fs.existsSync(strayDir)) {
   console.error(
@@ -1061,8 +1563,14 @@ server.listen(PORT, '127.0.0.1', () => {
 
 for (const signal of ['SIGINT', 'SIGTERM']) {
   process.once(signal, async () => {
-    stopRunner();
-    await stopUmbra().catch(() => {});
+    try {
+      await Promise.race([
+        enqueueAction('stopping', () => performStopInternal()),
+        sleep(12_000),
+      ]);
+    } catch {
+      /* shutting down anyway */
+    }
     process.exit(0);
   });
 }
