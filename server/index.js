@@ -10,7 +10,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
-import { landingPage, roomPage, notFoundPage, errorPage, modPage, dropCreatePage, dropRevealPage, dropStatusPage, dropCreatedPage } from './render.js';
+import { esc, landingPage, roomPage, notFoundPage, errorPage, modPage, dropCreatePage, dropRevealPage, dropStatusPage, dropCreatedPage, simplePage, transmissionsPage } from './render.js';
+import { createContentStore, ContentError } from './content.js';
+import { loadOrCreateSeed, ephemeralSeedKey, loadWrittenTransmissions, buildFeed, findTransmission, decodeGroups, formatRelative, formatTimestamp } from './station.js';
 import { SPACES } from './spaces.js';
 import { uniqueHandle, COLORS, isReservedHandle, NICK_RE, isValidNick } from './words.js';
 
@@ -1067,6 +1069,161 @@ function hasAdminCookie(req) {
   }
   return grant.role === 'admin';
 }
+
+// ---------------------------------------------------------------------------
+// Transmissions: deterministic noise from a local secret seed, plus written
+// transmissions from ~/.umbra/transmissions/ (outside the repo). Computed
+// on request from the clock — no timers, no database. The seed file is
+// created on first start if missing and is never overwritten or logged.
+// ---------------------------------------------------------------------------
+const STATION_SEED_FILE =
+  process.env.UMBRA_STATION_SEED_FILE || path.join(os.homedir(), '.umbra', 'station-seed');
+const TRANSMISSIONS_DIR =
+  process.env.UMBRA_TRANSMISSIONS_DIR || path.join(os.homedir(), '.umbra', 'transmissions');
+
+let stationSeed;
+try {
+  stationSeed = loadOrCreateSeed(STATION_SEED_FILE);
+} catch (err) {
+  console.error(`[station] seed unavailable (${err && err.message ? err.message : 'error'}); using an ephemeral seed for this process`);
+  stationSeed = ephemeralSeedKey();
+}
+
+const writtenStore = createContentStore({
+  load: () => loadWrittenTransmissions(TRANSMISSIONS_DIR),
+  label: 'transmissions',
+  onLoad: (items) => console.log(`[transmissions] loaded ${items.length} written transmission(s)`),
+});
+writtenStore.loadInitial();
+
+function decorateTransmission(item, nowMs) {
+  return item
+    ? { ...item, formatted: formatTimestamp(item.timestamp), relative: formatRelative(item.timestamp, nowMs) }
+    : null;
+}
+
+function stationFeed(nowMs) {
+  const feed = buildFeed(stationSeed, writtenStore.get() || [], nowMs);
+  return {
+    latest: decorateTransmission(feed.latest, nowMs),
+    archive: feed.archive.map((item) => decorateTransmission(item, nowMs)),
+  };
+}
+
+// Global decode rate limit: every visitor arrives via Tor looking like the
+// same client, so attempts are counted instance-wide, never per-session.
+// Every attempt pays the same small constant delay first.
+const DECODE_WINDOW_MS = 60_000;
+const DECODE_MAX_PER_WINDOW = 10;
+const DECODE_DELAY_MS = 250;
+let decodeTimes = [];
+async function decodeGate() {
+  const now = Date.now();
+  decodeTimes = decodeTimes.filter((t) => now - t < DECODE_WINDOW_MS);
+  const limited = decodeTimes.length >= DECODE_MAX_PER_WINDOW;
+  decodeTimes.push(now);
+  await new Promise((resolve) => setTimeout(resolve, DECODE_DELAY_MS));
+  return limited;
+}
+
+app.post('/transmissions/reload', async (req, reply) => {
+  if (!originAllowed(req)) {
+    reply.code(403).type('text/html; charset=utf-8');
+    return simplePage({
+      onion,
+      title: 'Reload refused',
+      body: '<h1 class="tx-title">Reload refused</h1><p>The request origin did not match this site.</p><p><a href="/transmissions">Back to transmissions</a></p>',
+    });
+  }
+  if (!hasAdminCookie(req)) {
+    reply.code(403).type('text/html; charset=utf-8');
+    return simplePage({
+      onion,
+      title: 'Reload refused',
+      body: '<h1 class="tx-title">Admins only</h1><p>Reloading written transmissions requires an admin login.</p><p><a href="/transmissions">Back to transmissions</a></p>',
+    });
+  }
+  const result = writtenStore.reload();
+  if (result.ok) {
+    return reply.code(303).header('location', '/transmissions').send();
+  }
+  const err = result.error;
+  reply.code(422).type('text/html; charset=utf-8');
+  const detail =
+    err instanceof ContentError
+      ? `<p class="guide-error">Content problem in <code>${esc(err.file)}</code><br>Field: <code>${esc(err.field)}</code><br>${esc(err.reason)}</p>`
+      : '<p class="guide-error">Written transmissions could not be loaded.</p>';
+  return simplePage({
+    onion,
+    title: 'Reload failed',
+    body: `<h1 class="tx-title">Reload failed</h1><p>${writtenStore.get() ? 'The previously loaded transmissions are still live.' : 'No written transmissions are loaded.'} Fix the problem below, then reload again.</p>${detail}<p><a href="/transmissions">Back to transmissions</a></p>`,
+  });
+});
+
+app.get('/transmissions', async (req, reply) => {
+  reply.type('text/html; charset=utf-8');
+  const now = Date.now();
+  const feed = stationFeed(now);
+  return transmissionsPage({
+    onion,
+    latest: feed.latest,
+    archive: feed.archive,
+    isAdmin: hasAdminCookie(req),
+  });
+});
+
+app.get('/transmissions/:id', async (req, reply) => {
+  const now = Date.now();
+  const item = findTransmission(stationSeed, writtenStore.get() || [], req.params.id, now);
+  if (!item) {
+    reply.code(404).type('text/html; charset=utf-8');
+    return notFoundPage({ onion, rooms: roomSummaries() });
+  }
+  reply.type('text/html; charset=utf-8');
+  const feed = stationFeed(now);
+  return transmissionsPage({
+    onion,
+    latest: feed.latest,
+    archive: feed.archive,
+    selected: decorateTransmission(item, now),
+    isAdmin: hasAdminCookie(req),
+  });
+});
+
+app.post('/transmissions/:id/decode', async (req, reply) => {
+  const limited = await decodeGate();
+  const now = Date.now();
+  const item = findTransmission(stationSeed, writtenStore.get() || [], req.params.id, now);
+  if (!item) {
+    reply.code(404).type('text/html; charset=utf-8');
+    return notFoundPage({ onion, rooms: roomSummaries() });
+  }
+  const decorated = decorateTransmission(item, now);
+  const feed = stationFeed(now);
+  if (limited) {
+    reply.code(429).type('text/html; charset=utf-8');
+    return transmissionsPage({
+      onion,
+      latest: feed.latest,
+      archive: feed.archive,
+      selected: decorated,
+      decoded: null,
+      rateLimited: true,
+      isAdmin: hasAdminCookie(req),
+    });
+  }
+  const key = formField(req.body?.key);
+  const decoded = decodeGroups(item.groups, key);
+  reply.type('text/html; charset=utf-8');
+  return transmissionsPage({
+    onion,
+    latest: feed.latest,
+    archive: feed.archive,
+    selected: decorated,
+    decoded,
+    isAdmin: hasAdminCookie(req),
+  });
+});
 
 app.get('/r/:slug', async (req, reply) => {
   const { slug } = req.params;

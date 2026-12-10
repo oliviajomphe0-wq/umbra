@@ -2509,3 +2509,156 @@ body.sidebar-open .menu-btn span:last-child {
   }
 }
 
+
+/* ---------------------------------------------------------------------------
+   Transmissions (numbers station): dark, spare, mono digits, slow CSS-only
+   ring drift. All colours/fonts come from the tokens and @font-face above.
+   --------------------------------------------------------------------------- */
+.content-main {
+  max-width: 46rem;
+  margin: 0 auto;
+  padding: 24px 20px 56px;
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.transmission-rings {
+  height: 170px;
+  margin: -8px 0 4px;
+  background: repeating-radial-gradient(
+    circle at 50% 135%,
+    transparent 0 26px,
+    var(--border) 26px 27px,
+    transparent 27px 54px
+  );
+  opacity: 0.55;
+  pointer-events: none;
+  animation: tx-drift 90s ease-in-out infinite alternate;
+}
+
+@keyframes tx-drift {
+  from { transform: scale(1); }
+  to { transform: scale(1.07); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .transmission-rings {
+    animation: none;
+  }
+}
+
+.tx-title {
+  font-size: clamp(1.6rem, 6vw, 2.4rem);
+  line-height: 1.15;
+  margin: 4px 0 12px;
+  overflow-wrap: break-word;
+}
+
+.tx-lede {
+  color: var(--secondary);
+  font-size: 1.05rem;
+  line-height: 1.55;
+  margin: 0 0 20px;
+}
+
+.tx-item {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 18px 20px;
+  margin: 14px 0 22px;
+}
+
+.tx-head {
+  margin: 0 0 10px;
+  color: var(--muted);
+  font-size: 0.9rem;
+  overflow-wrap: anywhere;
+}
+
+.tx-codename {
+  font-family: var(--mono);
+  color: var(--accent);
+  font-size: 1rem;
+  letter-spacing: 0.04em;
+}
+
+.tx-relative {
+  color: var(--secondary);
+}
+
+.tx-note {
+  color: var(--secondary);
+  margin: 0 0 10px;
+  overflow-wrap: break-word;
+}
+
+.tx-groups {
+  font-family: var(--mono);
+  font-size: 1.05rem;
+  line-height: 1.9;
+  color: var(--text);
+  margin: 0 0 14px;
+  overflow-wrap: anywhere;
+}
+
+.tx-group {
+  display: inline-block;
+  margin-right: 0.65em;
+}
+
+.tx-decode label {
+  display: block;
+  color: var(--muted);
+  font-size: 0.85rem;
+  margin-bottom: 6px;
+}
+
+.tx-decode-row {
+  display: flex;
+  gap: 8px;
+  align-items: stretch;
+}
+
+.tx-decode-row .input {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-family: var(--mono);
+}
+
+.tx-decoded {
+  margin-top: 16px;
+  border-top: 1px solid var(--border);
+  padding-top: 12px;
+}
+
+.tx-decoded h3 {
+  margin: 0 0 8px;
+  font-size: 0.95rem;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+}
+
+.tx-decoded pre {
+  font-family: var(--mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin: 0;
+  line-height: 1.6;
+}
+
+.tx-next {
+  font-family: var(--mono);
+  color: var(--muted);
+  letter-spacing: 0.08em;
+  margin: 22px 0 6px;
+}
+
+.tx-empty {
+  color: var(--muted);
+}
+
+.tx-reload {
+  margin: 24px 0;
+}

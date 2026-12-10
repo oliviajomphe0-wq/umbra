@@ -839,7 +839,7 @@ export function errorPage({ onion, rooms, status, message = '' }) {
 // Neutral bare page shell (no sidebar, splash, or scripts), retained
 // for upcoming spaces. Server-rendered only; creating one makes no
 // session or presence entry.
-export function simplePage({ onion, title, body }) {
+export function simplePage({ onion, title, body, head = '' }) {
   return layout({
     title: `${title} \u00b7 umbra`,
     onion,
@@ -847,5 +847,77 @@ export function simplePage({ onion, title, body }) {
     body: `<div class="front">${dropHeader()}<main class="site-main content-main">${body}</main>${dropFooter()}</div>`,
     bodyClass: 'page-front',
     bare: true,
+    head,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Transmissions: numbers-station page. Server-rendered only; the decode
+// form posts the key in the body (never a URL) and nothing is stored.
+// ---------------------------------------------------------------------------
+
+function transmissionItemHtml(item, decodedText) {
+  const groups = item.groups
+    .map((g) => `<span class="tx-group">${esc(g)}</span>`)
+    .join(' ');
+  const note = item.note ? `<p class="tx-note">${esc(item.note)}</p>` : '';
+  const decoded =
+    decodedText === null || decodedText === undefined
+      ? ''
+      : `<div class="tx-decoded"><h3>Decoded</h3><pre>${esc(decodedText || '· · ·')}</pre></div>`;
+  return `<article class="tx-item">
+    <p class="tx-head"><strong class="tx-codename">${esc(item.codename)}</strong> <time datetime="${esc(new Date(item.timestamp).toISOString())}">${esc(item.formatted)}</time> <span class="tx-relative">${esc(item.relative)}</span></p>
+    ${note}
+    <p class="tx-groups" aria-label="Digit groups">${groups}</p>
+    <form class="tx-decode" method="post" action="/transmissions/${esc(item.id)}/decode">
+      <label for="tx-key-${esc(item.id)}">Key</label>
+      <span class="tx-decode-row"><input class="input" id="tx-key-${esc(item.id)}" name="key" type="password" autocomplete="off"><button class="btn btn-ghost btn-sm" type="submit">Decode</button></span>
+    </form>
+    ${decoded}
+  </article>`;
+}
+
+export function transmissionsPage({
+  onion,
+  latest = null,
+  archive = [],
+  selected = null,
+  decoded = null,
+  rateLimited = false,
+  isAdmin = false,
+}) {
+  const rateNote = rateLimited
+    ? '<p class="guide-error" role="note">Slow down &mdash; too many decode attempts. Wait a moment and try again.</p>'
+    : '';
+  const selectedSection =
+    selected && (!latest || selected.id !== latest.id)
+      ? `<section aria-labelledby="tx-selected-title"><h2 id="tx-selected-title">Transmission</h2>${transmissionItemHtml(selected, decoded)}</section>`
+      : '';
+  const latestSection = latest
+    ? `<section aria-labelledby="tx-latest-title"><h2 id="tx-latest-title">Latest transmission</h2>${transmissionItemHtml(latest, selected && selected.id === latest.id ? decoded : null)}</section>`
+    : '<p>No transmission is available yet.</p>';
+  const shown = new Set([latest?.id, selected?.id].filter(Boolean));
+  const rest = archive.filter((item) => !shown.has(item.id));
+  const archiveHtml = rest.length
+    ? rest.map((item) => transmissionItemHtml(item, null)).join('\n')
+    : '<p class="tx-empty">Nothing else in the last 7 days.</p>';
+  const body = `<div class="transmission-rings" aria-hidden="true"></div>
+    <p class="eyebrow"><span class="eyebrow-dot"></span>Transmissions</p>
+    <h1 class="tx-title">Transmissions</h1>
+    <p class="tx-lede">Numbers, noise, and the occasional message.</p>
+    ${rateNote}
+    ${selectedSection}
+    ${latestSection}
+    <p class="tx-next">next: unknown</p>
+    <section aria-labelledby="tx-archive-title">
+      <h2 id="tx-archive-title">Archive &mdash; last 7 days</h2>
+      ${archiveHtml}
+    </section>
+    ${isAdmin ? '<form class="tx-reload" method="post" action="/transmissions/reload"><button class="btn btn-ghost btn-sm" type="submit">Reload written transmissions</button></form>' : ''}`;
+  return simplePage({
+    onion,
+    title: 'Transmissions',
+    body,
+    head: '<meta name="robots" content="noindex">',
   });
 }

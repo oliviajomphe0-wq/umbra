@@ -35,7 +35,7 @@ export const ARTICLE_STATUSES = Object.freeze(['verified', 'needs review']);
 // Slugs that would collide with real routes under /guide.
 const RESERVED_SLUGS = new Set(['search', 'reload']);
 
-const FRONT_MATTER_KEYS = new Set([
+export const ARTICLE_FRONT_MATTER_KEYS = new Set([
   'title',
   'summary',
   'section',
@@ -99,7 +99,7 @@ function stripQuotes(value) {
   return value;
 }
 
-function parseFrontMatter(raw, file) {
+export function parseFrontMatter(raw, file, allowedKeys = ARTICLE_FRONT_MATTER_KEYS) {
   if (!raw.startsWith('---\n') && !raw.startsWith('---\r\n')) {
     fail(file, 'front matter', 'missing opening --- delimiter');
   }
@@ -128,7 +128,7 @@ function parseFrontMatter(raw, file) {
     if (colon === -1) fail(file, 'front matter', `expected "key: value" but found: ${line.trim()}`);
     const key = line.slice(0, colon).trim();
     const value = line.slice(colon + 1).trim();
-    if (!FRONT_MATTER_KEYS.has(key)) fail(file, key || 'front matter', `unknown front-matter key "${key}"`);
+    if (!allowedKeys.has(key)) fail(file, key || 'front matter', `unknown front-matter key "${key}"`);
     if (Object.hasOwn(data, key)) fail(file, key, `duplicate front-matter key "${key}"`);
     if (key === 'sources' && value === '[]') {
       data.sources = [];

@@ -214,6 +214,41 @@ resources). Validate the archived articles any time with:
 npm run check-content   # prints file, field and reason; exits non-zero on any problem
 ```
 
+### Transmissions
+
+**Transmissions** is a quiet numbers-station page at `/transmissions`: the latest
+transmission, a `next: unknown` line, and an archive of the last 7 days. A transmission
+is a codename, a timestamp, and blocks of 5-digit groups. Most are automatic noise;
+some are written by the operator and hide a real sentence that only a visitor holding
+the key can decode. There are no accounts and no visitor posts, so there is nothing to
+moderate — and, like the rest of Umbra, no JavaScript, cookies, sessions, presence, or
+external requests (the page is `noindex`).
+
+- **Schedule and noise** are derived deterministically from a local secret seed
+  (`~/.umbra/station-seed`, 32 random bytes created on first start, mode `0600`, never
+  logged, shown, or committed): HMAC gives 1–3 transmission times per day at irregular
+  hours and the noise digit groups for each. Everything is computed on request from the
+  clock, so a restart changes nothing and the archive rebuilds itself. An existing seed
+  file is never overwritten; an invalid one is left as-is and an ephemeral in-memory
+  seed is used for that process instead.
+- **Written transmissions** are plain-text files in `~/.umbra/transmissions/` —
+  deliberately **outside the repo** — with front matter (`datetime`, `codename`,
+  optional `note`) and the digit groups as the body. They are loaded with the same
+  strict loader as the content engine: a broken file is skipped and logged with its
+  file and reason (the app still boots), and an admin can reload them without a restart.
+- **Authoring:** `scripts/new-transmission.sh` reads your sentence and key silently
+  (`read -s` — nothing in shell history or process arguments), encodes them, writes the
+  file, and prints the digit groups. The scheme is a one-time-pad-style digit addition
+  keyed from an HMAC expansion of your key; a wrong key decodes to plausible gibberish
+  with no error and no "wrong key" signal, so nobody can tell how close they are.
+  **This is a puzzle for atmosphere, NOT strong security** — real secrets belong in
+  Dead drop, not in a transmission.
+- **Decoding:** every transmission has a decode box. It works without JavaScript:
+  `POST /transmissions/:id/decode` takes the key in the request body (never a URL or
+  fragment), pays a constant small delay, and stores/logs nothing. Attempts are
+  rate-limited **globally** across the whole instance (every visitor looks like the
+  same IP over Tor), so the limit triggers for everyone together.
+
 ### Dead drop (one-read notes)
 
 `/drop` leaves a note that can be read **exactly once**. The browser generates a 256-bit key,
@@ -379,6 +414,10 @@ never in a URL.
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `GET` | `/` | landing page (front door; no cookie/session created) |
+| `GET` | `/transmissions` | numbers-station page: latest transmission, `next: unknown`, last-7-days archive (no cookie/session created) |
+| `GET` | `/transmissions/:id` | one transmission with its decode box |
+| `POST` | `/transmissions/:id/decode` | decode a transmission with a key posted in the body (global rate limit, constant delay, nothing stored or logged) |
+| `POST` | `/transmissions/reload` | admin-only reload of written transmissions from `~/.umbra/transmissions/` |
 | `GET` | `/welcome` | redirect to `/` (legacy) |
 | `GET` | `/r/:slug` | room page (JS client; server-rendered no-JS fallback) |
 | `GET` | `/r/:slug/poll` | **long-poll** transport: `since=<message id>&v=<state version>&sid=<session>`; holds up to 25 s, returns on change |

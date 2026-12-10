@@ -32,4 +32,12 @@ export const SPACES = Object.freeze([
     status: 'live',
     order: 30,
   }),
+  Object.freeze({
+    id: 'transmissions',
+    title: 'Transmissions',
+    description: 'Numbers, noise, and the occasional message. Next: unknown.',
+    href: '/transmissions',
+    status: 'live',
+    order: 40,
+  }),
 ]);

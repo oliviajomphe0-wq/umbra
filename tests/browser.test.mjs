@@ -558,8 +558,8 @@ test('landing page at 360px: no-JS, no overflow, no session, CTAs work', { skip:
     assert.ok(layout.headerEnterHeight >= 44, 'header Enter lobby is a 44px target');
     assert.ok(layout.heroEnterHeight >= 44, 'hero Enter the lobby is a 44px target');
     assert.ok(layout.createHeight >= 44, 'Create private room is a 44px target');
-    assert.equal(layout.cards, 3, 'default config renders the three live spaces');
-    assert.equal(layout.liveCards, 3);
+    assert.equal(layout.cards, 4, 'default config renders the four live spaces (incl. Transmissions)');
+    assert.equal(layout.liveCards, 4);
 
     // Zero cross-origin requests, no polling, and no cookies from just visiting.
     const origin = new URL(srv.base).origin;
@@ -732,3 +732,51 @@ test('dead drop create without WebCrypto fails clearly and sends nothing', { ski
   }
 });
 
+
+test('transmissions at 360px with JavaScript disabled: no overflow, no external requests, reduced motion honoured', { skip: engineSkip('chromium') }, async () => {
+  const srv = await startServer();
+  const browser = await playwright.chromium.launch();
+  try {
+    const context = await browser.newContext({
+      viewport: { width: 360, height: 640 },
+      javaScriptEnabled: false,
+    });
+    const page = await context.newPage();
+    const external = [];
+    page.on('request', (req) => {
+      const url = new URL(req.url());
+      if (url.host !== new URL(srv.base).host) external.push(req.url());
+    });
+
+    await page.goto(`${srv.base}/transmissions`, { waitUntil: 'domcontentloaded' });
+    assert.match(await page.locator('body').innerText(), /next: unknown/);
+    let overflow = await page.evaluate(
+      () => document.documentElement.scrollWidth > document.documentElement.clientWidth + 1,
+    );
+    assert.equal(overflow, false, 'transmissions page must not overflow at 360px');
+
+    const action = await page.locator('form[action^="/transmissions/"]').first().getAttribute('action');
+    assert.ok(action && action.endsWith('/decode'), 'a decode box is present');
+    await page.goto(`${srv.base}${action.replace(/\/decode$/, '')}`, { waitUntil: 'domcontentloaded' });
+    overflow = await page.evaluate(
+      () => document.documentElement.scrollWidth > document.documentElement.clientWidth + 1,
+    );
+    assert.equal(overflow, false, 'single transmission page must not overflow at 360px');
+    assert.deepEqual(external, [], 'transmissions pages make zero external requests');
+
+    const calm = await browser.newContext({
+      viewport: { width: 360, height: 640 },
+      javaScriptEnabled: false,
+      reducedMotion: 'reduce',
+    });
+    const calmPage = await calm.newPage();
+    await calmPage.goto(`${srv.base}/transmissions`, { waitUntil: 'domcontentloaded' });
+    const animationName = await calmPage.evaluate(() =>
+      getComputedStyle(document.querySelector('.transmission-rings')).animationName,
+    );
+    assert.equal(animationName, 'none', 'ring drift is disabled under prefers-reduced-motion');
+  } finally {
+    await browser.close();
+    await srv.stop();
+  }
+});
