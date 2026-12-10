@@ -1,13 +1,14 @@
-// Guide content: one Markdown file per article under content/guide/.
+// Neutral content engine: strict front-matter parsing and validation,
+// collection loading, a reloadable content store, and safe Markdown
+// rendering. Originally built for the Guide (now retired; its articles
+// live unserved in content/archive/guide/) and retained for reuse by
+// upcoming spaces.
 //
-// Articles are loaded and validated at startup. A broken file raises a
-// GuideError naming the file, the field and the reason; the app itself
-// catches that, logs it, and serves /guide as temporarily unavailable
-// instead of refusing to boot (see server/index.js). `npm run check-guide`
-// runs the same loader standalone for a loud, scriptable check.
-//
-// Editing an article is a file edit plus a restart (or an admin
-// POST /guide/reload) — never a code change.
+// A broken file raises a ContentError naming the file, the field and the
+// reason. Callers decide the failure policy: the store below logs the
+// error and keeps any previously loaded content live, so a failed reload
+// never takes working content down. `npm run check-content` runs the
+// archived-article loader standalone for a loud, scriptable check.
 
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import path from 'node:path';
@@ -19,7 +20,7 @@ import MarkdownIt from 'markdown-it';
 
 // Sections A-F, in the brief's order. An article's `section` must be one of
 // these; the index lists sections in this order.
-export const GUIDE_SECTIONS = Object.freeze([
+export const ARTICLE_SECTIONS = Object.freeze([
   'Getting Started',
   'Finding Your Way Around',
   'Privacy and Security Basics',
@@ -28,8 +29,8 @@ export const GUIDE_SECTIONS = Object.freeze([
   'Getting Help',
 ]);
 
-export const GUIDE_TYPES = Object.freeze(['established guidance', 'practical suggestion']);
-export const GUIDE_STATUSES = Object.freeze(['verified', 'needs review']);
+export const ARTICLE_TYPES = Object.freeze(['established guidance', 'practical suggestion']);
+export const ARTICLE_STATUSES = Object.freeze(['verified', 'needs review']);
 
 // Slugs that would collide with real routes under /guide.
 const RESERVED_SLUGS = new Set(['search', 'reload']);
@@ -48,10 +49,10 @@ const FRONT_MATTER_KEYS = new Set([
 const SLUG_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
-export class GuideError extends Error {
+export class ContentError extends Error {
   constructor(file, field, reason) {
     super(`${file}: ${field}: ${reason}`);
-    this.name = 'GuideError';
+    this.name = 'ContentError';
     this.file = file;
     this.field = field;
     this.reason = reason;
@@ -59,7 +60,7 @@ export class GuideError extends Error {
 }
 
 function fail(file, field, reason) {
-  throw new GuideError(file, field, reason);
+  throw new ContentError(file, field, reason);
 }
 
 // Only official Tor Project pages count as sources.
@@ -162,13 +163,13 @@ function validateArticle(data, body, file) {
 
   if (data.title.length > 120) fail(file, 'title', 'title is longer than 120 characters');
   if (data.summary.length > 300) fail(file, 'summary', 'summary is longer than 300 characters');
-  if (!GUIDE_SECTIONS.includes(data.section)) {
-    fail(file, 'section', `"${data.section}" is not one of: ${GUIDE_SECTIONS.join(', ')}`);
+  if (!ARTICLE_SECTIONS.includes(data.section)) {
+    fail(file, 'section', `"${data.section}" is not one of: ${ARTICLE_SECTIONS.join(', ')}`);
   }
-  if (!GUIDE_TYPES.includes(data.type)) {
+  if (!ARTICLE_TYPES.includes(data.type)) {
     fail(file, 'type', `must be "established guidance" or "practical suggestion", got "${data.type}"`);
   }
-  if (!GUIDE_STATUSES.includes(data.status)) {
+  if (!ARTICLE_STATUSES.includes(data.status)) {
     fail(file, 'status', `must be "verified" or "needs review", got "${data.status}"`);
   }
   if (!DATE_RE.test(data.last_reviewed)) {
@@ -215,7 +216,7 @@ function validateArticle(data, body, file) {
 // Loading
 // ---------------------------------------------------------------------------
 
-export function loadGuide(dir) {
+export function loadArticles(dir) {
   let entries;
   try {
     entries = readdirSync(dir);
@@ -258,7 +259,7 @@ export function loadGuide(dir) {
   // Section order is fixed (A-F); within a section, the `order` field rules.
   const bySlug = new Map();
   const sections = [];
-  for (const name of GUIDE_SECTIONS) {
+  for (const name of ARTICLE_SECTIONS) {
     const inSection = articles
       .filter((a) => a.section === name)
       .sort((a, b) => a.order - b.order || a.slug.localeCompare(b.slug));
@@ -278,20 +279,41 @@ export function loadGuide(dir) {
   return { dir, articles, bySlug, sections };
 }
 
-export function searchGuide(guide, query) {
-  const q = String(query || '').trim().toLowerCase();
-  if (!q) return [];
-  const results = [];
-  for (const article of guide.articles) {
-    if (
-      article.title.toLowerCase().includes(q) ||
-      article.summary.toLowerCase().includes(q)
-    ) {
-      results.push(article);
-      if (results.length >= 50) break;
+// Reloadable holder for loaded content. `load` is a zero-argument function
+// returning content or throwing (typically a ContentError). A failed load
+// keeps any previously loaded content live, remembers the error, and logs
+// "<label> content unavailable: <file>: <field>: <reason>" — the byte-for-
+// byte behaviour the Guide's admin reload relied on, now reusable by any
+// space. `initialLoad` mirrors startup: log the loaded count on success.
+export function createContentStore({ load, label = 'content', onLoad = null }) {
+  let current = null;
+  let lastError = null;
+  function tryLoad() {
+    try {
+      const loaded = load();
+      current = loaded;
+      lastError = null;
+      return { ok: true, content: loaded };
+    } catch (err) {
+      lastError = err;
+      const text =
+        err instanceof ContentError
+          ? `${err.file}: ${err.field}: ${err.reason}`
+          : String(err && err.message ? err.message : err);
+      console.error(`[${label}] content unavailable: ${text}`);
+      return { ok: false, error: err };
     }
   }
-  return results;
+  return {
+    get: () => current,
+    getError: () => lastError,
+    reload: tryLoad,
+    loadInitial() {
+      const result = tryLoad();
+      if (result.ok && onLoad) onLoad(result.content);
+      return result;
+    },
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -324,7 +346,7 @@ function slugifyHeading(text, seen) {
   return slug;
 }
 
-function isInternalGuideHref(href) {
+function isInternalHref(href) {
   return (
     href.startsWith('/guide/') ||
     href === '/guide' ||
@@ -347,7 +369,7 @@ md.renderer.rules.heading_open = (tokens, idx, _options, env) => {
 
 md.renderer.rules.link_open = (tokens, idx, _options, env) => {
   const href = tokens[idx].attrGet('href') || '';
-  if (isInternalGuideHref(href)) {
+  if (isInternalHref(href)) {
     env._guideLinks.push(false);
     const normalized = href.startsWith('#') || href.startsWith('/')
       ? href
@@ -369,8 +391,8 @@ md.renderer.rules.image = (tokens, idx) => {
   return `<span class="guide-ext">[image: ${escapeHtml(alt)}]</span>`;
 };
 
-export function renderGuideArticle(article) {
+export function renderMarkdown(body) {
   const env = { _guideToc: [], _guideSeen: new Set(), _guideLinks: [] };
-  const html = md.render(article.body, env);
+  const html = md.render(body, env);
   return { html, toc: env._guideToc.filter((h) => h.level === 2) };
 }
