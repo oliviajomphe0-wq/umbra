@@ -566,15 +566,12 @@
     updateComposerState();
   }
 
-  // --- lobby nickname gate --------------------------------------------------
-  function nickErrorText(error) {
-    return (
-      {
-        taken: 'that nickname is already in use in the lobby',
-        reserved: 'that nickname is reserved',
-        invalid: '2\u201320 characters: letters, numbers, dash, underscore',
-      }[error] || 'nickname rejected'
-    );
+  // --- chosen names ---------------------------------------------------------
+  // Every rejection uses the same generic text: never reveal who holds a
+  // name or why a candidate failed.
+  var NAME_TAKEN_TEXT = 'That name is taken. Pick another.';
+  function nickErrorText() {
+    return NAME_TAKEN_TEXT;
   }
 
   function showNickGate(error) {
@@ -823,7 +820,11 @@
     state.handle = handle;
     state.savedColor = Number.isInteger(Number(color)) ? Number(color) : 0;
     saveStoredSession();
-    if (nickInput) nickInput.value = handle;
+    try {
+      if (sessionStore && handle) sessionStore.setItem('umbra:last-name', handle);
+    } catch {
+      /* storage is best-effort */
+    }
     if (youEl) youEl.textContent = handle;
     if ($('you')) {
       const dot = $('you').querySelector('.avatar');
@@ -1202,14 +1203,20 @@
 
   async function postNick(nick) {
     const { data } = await postJson(`/r/${slug}/nick`, { nick });
+    const errEl = $('nick-change-error');
     if (data && data.ok) {
       state.nickPending = false;
       hideNickGate();
+      if (errEl) errEl.hidden = true;
       setHandle(data.handle, data.color);
+      if (nickInput) nickInput.value = '';
       updateComposerState();
     } else {
-      state.nickPending = true;
-      showNickGate(data && data.error);
+      if (errEl) {
+        errEl.textContent = nickErrorText();
+        errEl.hidden = false;
+      }
+      if (nickInput) nickInput.value = state.handle || '';
       updateComposerState();
     }
     schedulePoll(0);
@@ -1385,21 +1392,11 @@
     sendMod(payload);
   });
 
-  // --- lobby nickname gate controls -----------------------------------------
-  $('nick-gate-join')?.addEventListener('click', () => {
-    postNick(nickGateInput ? nickGateInput.value.trim() : '');
-  });
-  $('nick-gate-random')?.addEventListener('click', () => postNick(''));
-  nickGateInput?.addEventListener('keydown', (event) => {
-    if (event.key === 'Enter') {
-      event.preventDefault();
-      postNick(nickGateInput.value.trim());
-    }
-  });
-  $('nick-random')?.addEventListener('click', () => postNick(''));
-  nickInput?.addEventListener('change', () => {
-    const value = nickInput.value.trim();
-    if (value && value !== state.handle) postNick(value);
+  // --- change-name form (JS enhancement; plain POST works without JS)------
+  $('nick-change-form')?.addEventListener('submit', (event) => {
+    event.preventDefault();
+    const value = nickInput ? nickInput.value.trim() : '';
+    if (value) postNick(value);
   });
 
   // --- invite links --------------------------------------------------------

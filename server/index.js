@@ -10,11 +10,11 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
-import { esc, landingPage, roomPage, notFoundPage, errorPage, modPage, dropCreatePage, dropRevealPage, dropStatusPage, dropCreatedPage, simplePage, transmissionsPage } from './render.js';
+import { esc, landingPage, roomPage, notFoundPage, errorPage, modPage, dropCreatePage, dropRevealPage, dropStatusPage, dropCreatedPage, simplePage, transmissionsPage, nameScreenPage } from './render.js';
 import { createContentStore, ContentError } from './content.js';
 import { loadOrCreateSeed, ephemeralSeedKey, loadWrittenTransmissions, buildFeed, findTransmission, decodeGroups, formatRelative, formatTimestamp } from './station.js';
 import { SPACES } from './spaces.js';
-import { uniqueHandle, COLORS, isReservedHandle, NICK_RE, isValidNick } from './words.js';
+import { COLORS, isReservedHandle, NICK_RE, isValidNick, nameSkeleton, NAME_TAKEN_MESSAGE, randomHandle } from './words.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -210,12 +210,6 @@ function privateRoomCount() {
     if (room.kind !== 'lobby') n += 1;
   }
   return n;
-}
-
-// A free random nickname for the lobby, avoiding present sessions and posters.
-function lobbyRandomNick(room) {
-  const taken = new Set([...room.handles, ...room.posters.keys()]);
-  return uniqueHandle(taken);
 }
 
 function dropReceiptHash(receipt) {
@@ -845,6 +839,8 @@ function ensureSession(req, reply, room, { touch = true, bodyToken = '' } = {}) 
       hasActivitySignal: false,
       reportedState: null,
       leftAt: null,
+      lastHandle: null,
+      lastNickChangeAt: 0,
       tokens: RATE_BURST,
       lastRefill: now(),
     };
@@ -886,9 +882,9 @@ function applyActivitySignal(session, source) {
 // System lines ("<nick> joined" / "<nick> left"): server-generated, plain
 // text only (just the nickname), monotonic ids like real messages, same 24h
 // TTL, rate-limited to one notice per person per NOTICE_MIN_MS.
-function emitSystemNotice(room, type, handle) {
+function emitSystemNotice(room, type, handle, previousHandle = null) {
   if (!handle) return;
-  const key = String(handle).toLowerCase();
+  const key = String(previousHandle || handle).toLowerCase();
   const t = now();
   if (t - (room.noticeTimes.get(key) || 0) < NOTICE_MIN_MS) return;
   room.noticeTimes.set(key, t);
@@ -899,7 +895,12 @@ function emitSystemNotice(room, type, handle) {
     handle,
     color: 0,
     kind: 'system',
-    text: `${handle} ${type === 'join' ? 'joined' : 'left'}`,
+    text:
+      type === 'join'
+        ? `${handle} joined`
+        : type === 'leave'
+          ? `${handle} left`
+          : `${previousHandle} is now ${handle}`,
     mod: false,
     ts: t,
   };
@@ -918,49 +919,112 @@ function sessionColor(session, wantColor) {
   return session.color;
 }
 
-// Assign or keep the display handle for a session. "Name taken" only applies
-// to a DIFFERENT session token (or a no-JS poster).
-function assignHandle(room, session, requested, wantColor) {
-  sessionColor(session, wantColor);
-  if (session.handle) {
-    return { status: 'resumed', handle: session.handle };
-  }
+// --- chosen names -----------------------------------------------------------
+// First-come-first-served per room. A name exists only once a session
+// confirms one (claimName); there is no automatic assignment anywhere.
+// Uniqueness is case-insensitive and skeleton-based (see words.js), and
+// the check-and-set in claimName is fully synchronous, so simultaneous
+// submissions produce exactly one winner. A name stays taken while its
+// holder is present or away, and is released at the same points the
+// sweeper deletes gone sessions (leave grace expiry, silence past
+// GONE_MS, or abandonment).
+const NICK_CHANGE_COOLDOWN_MS = 5 * 60 * 1000;
+const LAST_NAME_COOKIE = 'umbra_last_name';
 
-  let status;
-  if (room.kind === 'lobby') {
-    if (requested) {
-      if (isReservedHandle(requested)) {
-        status = 'reserved';
-      } else if (!NICK_RE.test(requested)) {
-        status = 'invalid';
-      } else if (room.handles.has(requested) || room.posters.has(requested)) {
-        status = 'taken';
-      } else {
-        status = 'ok';
-        session.handle = requested;
-      }
-      if (!session.handle) session.handle = lobbyRandomNick(room);
-    } else {
-      status = 'random';
-      session.handle = lobbyRandomNick(room);
+function sessionNameLive(session, t = now()) {
+  if (!session || !session.handle) return false;
+  if (session.leftAt != null) return t - session.leftAt < LEAVE_GRACE_MS;
+  if (t - session.lastSeen >= GONE_MS) return false;
+  if (isAbandoned(session, t)) return false;
+  return true;
+}
+
+function nameTakenBy(room, skeleton, exceptSession) {
+  if (!skeleton) return true;
+  const t = now();
+  for (const s of room.sessions.values()) {
+    if (s !== exceptSession && s.handle && sessionNameLive(s, t) && nameSkeleton(s.handle) === skeleton) {
+      return true;
     }
-  } else if (
-    HANDLE_RE.test(requested) &&
-    !isReservedHandle(requested) &&
-    !room.handles.has(requested)
-  ) {
-    status = 'ok';
-    session.handle = requested;
-  } else {
-    status = 'random';
-    session.handle = uniqueHandle(room.handles);
   }
+  for (const [handle, poster] of room.posters) {
+    if (posterPresenceState(poster, t) !== 'gone' && nameSkeleton(handle) === skeleton) {
+      return true;
+    }
+  }
+  return false;
+}
 
-  room.handles.add(session.handle);
+function lastNameCookieHeader(handle) {
+  return `${LAST_NAME_COOKIE}=${encodeURIComponent(handle)}; HttpOnly; Path=/; Max-Age=${COOKIE_MAX_AGE}; SameSite=Strict`;
+}
+
+function appendSetCookie(reply, value) {
+  const existing = reply.getHeader('set-cookie');
+  if (!existing) {
+    reply.header('set-cookie', value);
+  } else {
+    reply.header('set-cookie', [...[].concat(existing), value]);
+  }
+}
+
+function suggestedNameFor(room, session, req) {
+  if (req?.query?.random === '1') {
+    for (let i = 0; i < 16; i += 1) {
+      const candidate = randomHandle();
+      if (isValidNick(candidate) && !nameTakenBy(room, nameSkeleton(candidate), session)) {
+        return candidate;
+      }
+    }
+    return '';
+  }
+  const candidates = [];
+  if (session?.lastHandle) candidates.push(session.lastHandle);
+  if (typeof req?.query?.h === 'string') candidates.push(req.query.h);
+  const cookieValue = parseCookies(req?.headers?.cookie)[LAST_NAME_COOKIE];
+  if (cookieValue) {
+    try {
+      candidates.push(decodeURIComponent(cookieValue));
+    } catch {
+      /* malformed cookie: ignore */
+    }
+  }
+  for (const candidate of candidates) {
+    const name = typeof candidate === 'string' ? candidate.trim() : '';
+    if (name && isValidNick(name) && !nameTakenBy(room, nameSkeleton(name), session)) {
+      return name;
+    }
+  }
+  return '';
+}
+
+// Claim (first join) or change a session's name. Synchronous check-and-set:
+// no await exists between the taken check and the assignment, so racing
+// submissions have exactly one winner. Returns {ok:false} uniformly for
+// invalid, reserved, taken or confusable names — callers surface only
+// NAME_TAKEN_MESSAGE and never reveal who holds a name or why it failed.
+function claimName(room, session, rawName) {
+  const name = typeof rawName === 'string' ? rawName.trim() : '';
+  if (!name || !NICK_RE.test(name) || isReservedHandle(name)) return { ok: false };
+  if (session.handle === name) return { ok: true, handle: name, changed: false, joined: false };
+  if (nameTakenBy(room, nameSkeleton(name), session)) return { ok: false };
+  const previous = session.handle;
+  sessionColor(session);
+  if (previous) {
+    room.handles.delete(previous);
+    session.lastHandle = previous;
+  }
+  session.handle = name;
+  room.handles.add(name);
   if (session.joinedAt == null) session.joinedAt = now();
   if (session.lastActiveAt == null) session.lastActiveAt = session.joinedAt;
-  emitSystemNotice(room, 'join', session.handle);
-  return { status, handle: session.handle };
+  if (!previous) {
+    emitSystemNotice(room, 'join', name);
+  } else {
+    session.lastNickChangeAt = now();
+    emitSystemNotice(room, 'rename', name, previous);
+  }
+  return { ok: true, handle: name, changed: !!previous, joined: !previous, previous };
 }
 
 // --- room state notifications ----------------------------------------------
@@ -1245,17 +1309,22 @@ app.get('/r/:slug', async (req, reply) => {
   }
   const { session } = resolved;
 
-  // No-JS identity: the handle travels in the refresh URL (?h=&c=) so it
-  // survives reloads without any storage. JS clients use the session cookie.
-  const queryHandle = typeof req.query?.h === 'string' ? req.query.h : '';
-  const queryColor = Number(req.query?.c);
+  // No chosen name yet: the name screen, before any join. The session
+  // exists (cookie) but is not present, listed, counted, or noticed
+  // until a name is accepted. The ?h= left by an older no-JS refresh is
+  // only ever a suggestion in the field, never an assignment.
   if (!session.handle) {
-    const requested = queryHandle || '';
-    const assigned = assignHandle(room, session, requested, queryColor);
-    if (assigned.status !== 'resumed') bumpState(room);
+    reply.type('text/html; charset=utf-8');
+    return nameScreenPage({
+      onion,
+      rooms: roomSummaries(),
+      room,
+      suggested: suggestedNameFor(room, session, req),
+      error: req.query?.nameError === 'taken' ? NAME_TAKEN_MESSAGE : '',
+    });
   }
   const handle = session.handle;
-  const color = sessionColor(session, queryColor);
+  const color = sessionColor(session);
 
   reply.type('text/html; charset=utf-8');
   const counts = presenceCounts(room);
@@ -1275,6 +1344,7 @@ app.get('/r/:slug', async (req, reply) => {
     role: effectiveRole(session),
     isMod: effectiveMod(session),
     modConfigured: modRecord !== null || adminRecord !== null,
+    nameError: req.query?.nameError === 'taken',
   });
 });
 
@@ -1352,13 +1422,30 @@ app.get('/r/:slug/poll', async (req, reply) => {
   const { session } = resolved;
 
   if (!session.handle) {
-    const requested =
-      typeof req.query?.nick === 'string'
-        ? req.query.nick
-        : typeof req.query?.h === 'string'
-          ? req.query.h
-          : '';
-    assignHandle(room, session, requested, req.query?.c);
+    // Unnamed sessions poll for nothing: no messages leak before joining,
+    // and they are never counted as present.
+    const counts = presenceCounts(room);
+    return reply.send({
+      ok: true,
+      needsName: true,
+      sid: session.sid,
+      modConfigured: modRecord !== null || adminRecord !== null,
+      v: room.stateVersion,
+      cursor: room.seq,
+      messages: [],
+      removed: [],
+      cleared: room.clearCount,
+      presence: { n: counts.here, here: counts.here, away: counts.away, members: publicMembers(room) },
+      you: {
+        handle: null,
+        color: session.color,
+        role: effectiveRole(session),
+        mod: effectiveRole(session) !== null,
+        muted: false,
+      },
+      locked: room.locked === true,
+      notice: room.notice,
+    });
   }
   const beforeSignalState = sessionPresenceState(session);
   applyActivitySignal(session, req.query);
@@ -1478,25 +1565,12 @@ async function handleSend(req, reply) {
   const { session } = resolved;
 
   if (!session.handle) {
-    assignHandle(room, session, formField(req.body?.handle), req.body?.color);
-  } else if (room.kind === 'lobby' && !/application\/json/.test(String(req.headers['content-type'] || ''))) {
-    // The no-JS composer's nickname field renames this same session (never a
-    // takeover): taken only applies to a DIFFERENT session token or poster.
-    // JSON clients rename via /nick only, so forged fields in a send body
-    // stay inert.
-    const requested = formField(req.body?.handle);
-    if (requested && requested !== session.handle) {
-      const taken =
-        [...room.sessions.values()].some((s) => s !== session && s.handle === requested) ||
-        room.posters.has(requested);
-      if (isReservedHandle(requested) || !NICK_RE.test(requested) || taken) {
-        return reply.code(400).send({ ok: false, error: 'nickname not available' });
-      }
-      room.handles.delete(session.handle);
-      session.handle = requested;
-      room.handles.add(requested);
-      bumpState(room);
+    // Sending never assigns a name: joining happens only on the name
+    // screen. (Renames happen via /nick only, never via send fields.)
+    if (/application\/json/.test(String(req.headers['content-type'] || ''))) {
+      return reply.code(409).send({ ok: false, error: 'name-required' });
     }
+    return reply.code(303).header('location', `/r/${room.slug}`).send();
   }
 
   applyActivitySignal(session, req.body);
@@ -1582,45 +1656,70 @@ app.post('/r/:slug/send', handleSend);
 app.post('/r/:slug/post', handleSend); // legacy alias for the no-JS form
 
 // ---------------------------------------------------------------------------
-// Nickname change (lobby)
+// Chosen names: claim on first join, rename afterwards (all rooms).
+// POST /r/:slug/nick { nick } — JSON for JS clients, form for no-JS.
+// Every rejection (invalid, reserved, taken, confusable, cooldown) uses
+// the same generic shape and message, so responses never reveal who
+// holds a name or why a candidate failed. Form posts redirect: success
+// to the room, failure back to the name screen (unnamed) or the room
+// (named) with ?nameError=taken, which renders only the generic text.
 // ---------------------------------------------------------------------------
 app.post('/r/:slug/nick', async (req, reply) => {
-  if (!originAllowed(req)) return reply.code(403).send({ ok: false, error: 'origin' });
+  const isJson = /application\/json/.test(String(req.headers['content-type'] || ''));
+  if (!originAllowed(req)) {
+    return isJson
+      ? reply.code(403).send({ ok: false, error: 'taken' })
+      : reply.code(403).type('text/html; charset=utf-8').send('Forbidden');
+  }
   const room = validSlug(req.params.slug) ? rooms.get(req.params.slug) : null;
-  if (!room) return reply.code(404).send({ ok: false, error: 'no room' });
-  if (room.kind !== 'lobby') {
-    return reply.code(400).send({ ok: false, error: 'private rooms assign handles' });
+  if (!room) {
+    return isJson
+      ? reply.code(404).send({ ok: false, error: 'taken' })
+      : reply.code(404).type('text/html; charset=utf-8').send('Not found');
   }
 
   const resolved = ensureSession(req, reply, room);
-  if (resolved.banned) return reply.code(403).send({ ok: false, error: 'banned' });
+  if (resolved.banned) {
+    return isJson
+      ? reply.code(403).send({ ok: false, error: 'taken' })
+      : reply.code(403).type('text/html; charset=utf-8').send('Forbidden');
+  }
   const { session } = resolved;
+  const wasNamed = Boolean(session.handle);
 
-  const nick = formField(req.body?.nick);
-  let next;
-  if (!nick) {
-    next = lobbyRandomNick(room);
-  } else if (isReservedHandle(nick)) {
-    return reply.send({ ok: false, error: 'reserved' });
-  } else if (!NICK_RE.test(nick)) {
-    return reply.send({ ok: false, error: 'invalid' });
-  } else {
-    // "Taken" applies only to a DIFFERENT session token (or a poster).
-    const taken =
-      [...room.sessions.values()].some((s) => s !== session && s.handle === nick) ||
-      room.posters.has(nick);
-    if (taken) return reply.send({ ok: false, error: 'taken' });
-    next = nick;
-  }
+  const fail = () => {
+    if (isJson) return reply.send({ ok: false, error: 'taken' });
+    return reply
+      .code(303)
+      .header(
+        'location',
+        wasNamed
+          ? `/r/${room.slug}?nameError=taken`
+          : `/r/${room.slug}?nameError=taken`,
+      )
+      .send();
+  };
 
-  if (next !== session.handle) {
-    room.handles.delete(session.handle);
-    session.handle = next;
-    room.handles.add(next);
+  const nick = formField(req.body?.nick) || formField(req.body?.handle);
+  if (!nick) return fail();
+  // Change-name cooldown: 5 minutes per session (initial claim exempt).
+  if (
+    wasNamed &&
+    nick !== session.handle &&
+    now() - (session.lastNickChangeAt || 0) < NICK_CHANGE_COOLDOWN_MS
+  ) {
+    return fail();
   }
+  const result = claimName(room, session, nick);
+  if (!result.ok) return fail();
+
   session.lastActiveAt = now();
+  appendSetCookie(reply, lastNameCookieHeader(session.handle));
   bumpState(room);
-  return reply.send({ ok: true, handle: session.handle, color: session.color });
+  if (isJson) {
+    return reply.send({ ok: true, handle: session.handle, color: session.color });
+  }
+  return reply.code(303).header('location', `/r/${room.slug}`).send();
 });
 
 // ---------------------------------------------------------------------------
@@ -1681,10 +1780,6 @@ async function handleModLogin(req, reply) {
 
   if (modLockedOut()) return fail(429, 'too many attempts, try later');
   if (!records.modRecord && !records.adminRecord) return fail(403, 'mod not configured');
-
-  if (!session.handle) {
-    assignHandle(room, session, formField(req.body?.handle), req.body?.color);
-  }
 
   const password = typeof req.body?.password === 'string' ? req.body.password : '';
   // Both hashes are checked on every attempt (admin first, then mod) so the
@@ -1761,9 +1856,6 @@ app.get('/mod', async (req, reply) => {
     });
   }
   const { session } = resolved;
-  if (!session.handle) {
-    assignHandle(room, session, typeof req.query?.h === 'string' ? req.query.h : '', req.query?.c);
-  }
   const role = effectiveRole(session);
   const isMod = role !== null;
   reply.type('text/html; charset=utf-8');

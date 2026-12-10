@@ -149,9 +149,10 @@ live in `~/.umbra/tor/` on the phone. Wipe everything by deleting the `umbra` fo
   the spaces below. It sets no cookie and creates no session or presence entry; it works fully
   with JavaScript disabled. (`/welcome` redirects to `/`.)
 - **Lobby** — the permanent public lobby lives at `/r/lobby`: no invite, no key, plaintext
-  messages labeled **PUBLIC · not end-to-end encrypted** in the header. You pick a nickname (2–20 chars, letters/numbers/dash/underscore,
-  unique in the room, `moderator`-like names reserved) with a Random button; it's kept in
-  `sessionStorage` only. Lobby messages still expire after 24 hours.
+  messages labeled **PUBLIC · not end-to-end encrypted** in the header. Opening any room
+  first shows a **Choose your name** screen — the chat isn't shown and you aren't
+  present, listed, or counted until a name is accepted. Lobby messages still expire
+  after 24 hours.
 - **Create private room** — every private room gets a random 12-character slug and is
   encrypted end-to-end: with JS enabled the browser generates a 32-byte room key in the URL
   fragment (`#k=…`), and the server **rejects plaintext in private rooms outright** (relay
@@ -161,6 +162,18 @@ live in `~/.umbra/tor/` on the phone. Wipe everything by deleting the `umbra` fo
 - **Identity** — no accounts. A random session token (HttpOnly `SameSite=Strict` cookie scoped
   to the room path, `sessionStorage` sid as fallback) owns your nickname, color, moderator
   state, mute and ban. Nothing is tied to a connection, so dropped requests change nothing.
+- **Names** — you choose your name (2–20 characters, ASCII letters/numbers/dash/underscore,
+  whitespace trimmed; no spaces or emoji), first come, first served. Uniqueness is per room,
+  case-insensitive and skeleton-based (0→o, 1/i→l, dashes/underscores ignored), so
+  look-alikes can't coexist; role names (`admin`, `administrator`, `owner`, `root`, `system`,
+  `moderator`, `mod` and look-alikes) are reserved for everyone. Every rejection says only
+  “That name is taken. Pick another.” A name stays yours while your session is present or
+  away and is released when it leaves (after the leave grace) or is abandoned — then anyone
+  may take it, and a returning session chooses again (its last name is suggested in this
+  browser when still free). A stable random colour dot travels with the name, and past
+  messages keep the name and colour they were sent with. You can change your name once per
+  5 minutes (one muted “\<old\> is now \<new\>” line; the old name frees immediately). The
+  same screen and rules apply with JavaScript off, via a plain form post.
 - **Presence** — five states derived server-side from timestamps only: **just joined**
   (first 30 s, “new” tag), **active** (interacted in the last 2 min, tab visible),
   **idle** (polling but quiet for 2+ min, slightly dimmed), **away** (tab hidden or not
@@ -361,7 +374,7 @@ each other.
    ciphertext envelope is capped at 4,000 base64url characters server-side.
 
 Keys are not stored in `localStorage` or anywhere on disk. In JS mode the tab also keeps a
-copy in `sessionStorage` (room key, assigned handle — tab-scoped only,
+copy in `sessionStorage` (room key, chosen name — tab-scoped only,
 gone when the tab closes) so reloads don't drop your identity; the fragment remains the
 portable copy. Losing both loses the room's history for you.
 
@@ -427,7 +440,7 @@ never in a URL.
 | `GET` | `/d/:id` | neutral reveal page — a GET never consumes or reveals the note |
 | `POST` | `/d/:id/reveal` | atomically returns ciphertext and destroys it; identical generic error otherwise |
 | `GET` | `/d/:id/status/:receipt` | creator receipt: unread / read (with time) / expired — never the note |
-| `POST` | `/r/:slug/nick` | change the lobby nickname of *this* session |
+| `POST` | `/r/:slug/nick` | claim a name on first join, or change it later (once per 5 min); every rejection uses the same generic error |
 | `GET` | `/mod?room=<slug>` | no-JS moderator page (password form + control forms) |
 | `POST` | `/mod/login` | password login (body only; also `/r/:slug/mod/login`); checks admin then mod hash every attempt, constant ~1 s delay, shared lockout; returns `{ role }` |
 | `POST` | `/mod/logout` | leave mod for this session (also `/r/:slug/mod/logout`) |
@@ -693,8 +706,9 @@ knowing which is which matters more than the marketing version.
   traffic and later obtains the key can decrypt that room's history (bounded by the 24h TTL
   only for what the *server* kept, not for what an observer recorded).
 - **Impersonation.** There are no accounts, so there is nothing to authenticate against. In
-  encrypted mode the server assigns a handle per session, but handles prove nothing; in
-  the plaintext fallback anyone can submit any handle at all. Content, not identity, is the
+  names are user-chosen and first-come-first-served, but they are not identities: anyone
+  can take a currently-free name (including one used earlier), so nobody should trust
+  “who someone is” from a name alone. Content, not identity, is the
   only signal — and anyone with the invite link is a full participant. The one exception is
   the MODERATOR badge: the server stamps it only after a verified password login, and the handle
   `moderator` itself is reserved so nobody can fake the look of it.
@@ -732,7 +746,7 @@ knowing which is which matters more than the marketing version.
 - **The lobby is public plaintext.** Everyone who can reach the onion address can read it,
   and the server sees every message in the clear — the header says so, but treat anything
   posted there as published. Lobby nicknames are unauthenticated cosmetics: anyone can take
-  a free nickname, and uniqueness only holds among currently-present users, so a nickname
+  a free nickname, and uniqueness only holds among present-or-away sessions, so a nickname
   proves nothing about who someone is (the server-stamped MODERATOR badge, backed by a
   verified password login, remains the only verified mark).
 - **Dead-drop limits.** A read link is a bearer secret: whoever opens it first reads the

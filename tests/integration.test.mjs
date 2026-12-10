@@ -95,6 +95,7 @@ async function startServer(extraEnv = {}) {
 }
 
 // Minimal browser-like client: keeps cookies, nothing else.
+let nickCounter = 0;
 function httpClient(base, slug) {
   const jar = new Map();
   async function req(pathname, opts = {}) {
@@ -118,8 +119,23 @@ function httpClient(base, slug) {
     jar,
     req,
     async page(pathname = `/r/${slug}`) {
-      const res = await req(pathname);
-      return { status: res.status, html: await res.text() };
+      let res = await req(pathname);
+      let html = await res.text();
+      if (html.includes('id="name-form"')) {
+        // Rooms now open on a name screen: claim an explicit unique name
+        // (as a real visitor would) and reload into the room.
+        const roomSlug = (pathname.match(/\/r\/([^/?]+)/) || [])[1] || slug;
+        nickCounter += 1;
+        const claim = await req(`/r/${roomSlug}/nick`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ nick: `tester${nickCounter}` }),
+        });
+        await claim.text();
+        res = await req(pathname);
+        html = await res.text();
+      }
+      return { status: res.status, html };
     },
     async poll({ since = 0, v = -1, qs = '', signal } = {}) {
       const res = await req(`/r/${slug}/poll?since=${since}&v=${v}${qs}`, signal ? { signal } : {});
@@ -499,8 +515,13 @@ test('mod password login: wrong rejected, right grants everywhere, forged roles 
     assert.equal(forged.mod, false, 'a password in a send body grants nothing');
     assert.equal(forged.handle, poll.data.you.handle);
 
+    // A forged handle field in a send body is inert: the message posts
+    // under the session's own chosen name, never an assigned/spoofed one.
     const reserved = await member.postForm({ handle: 'moderator', text: 'reserved nick' });
-    assert.equal(reserved.status, 400);
+    assert.equal(reserved.status, 303);
+    poll = await member.poll({ since: 0, v: -1 });
+    const forgedHandleMsg = poll.data.messages.find((m) => m.text === 'reserved nick');
+    assert.equal(forgedHandleMsg.handle, poll.data.you.handle, 'forged handle field ignored; own name used');
 
     const wrong = await member.loginMod('definitely-wrong-password');
     assert.equal(wrong.status, 401);
@@ -832,13 +853,19 @@ test('nickname is owned by the session token, not by a connection', async () => 
 
     // The owner keeps reusing its own name.
     assert.equal((await a.nick('alice')).data.ok, true);
-    assert.equal((await a.nick('bob')).data.ok, true);
-    assert.equal((await b.nick('bob')).data.error, 'taken');
+    // A second rename inside the 5-minute cooldown is rejected with the
+    // same generic error shape as every other name rejection.
+    assert.equal((await a.nick('bob')).data.error, 'taken');
+    // alice never became bob, so bob is still free for b to claim.
+    assert.equal((await b.nick('bob')).data.ok, true);
 
-    assert.equal((await b.nick('moderator')).data.error, 'reserved');
-    assert.equal((await b.nick('x')).data.error, 'invalid');
-    assert.equal((await b.nick('has space')).data.error, 'invalid');
-    assert.equal((await b.nick('')).data.ok, true, 'empty nick = random');
+    const c = httpClient(srv.base, 'lobby');
+    await c.page('/r/lobby');
+    assert.equal((await c.nick('moderator')).data.error, 'taken');
+    assert.equal((await c.nick('x')).data.error, 'taken');
+    assert.equal((await c.nick('has space')).data.error, 'taken');
+    assert.equal((await c.nick('')).data.ok, false, 'empty nick never auto-assigns a name');
+    assert.equal((await c.nick('')).data.error, 'taken');
   } finally {
     await srv.stop();
   }
@@ -1130,7 +1157,10 @@ test('system notices are rate-limited to one per person per 30s', async () => {
       return p.data.messages.some((m) => m.text === 'flap-user left');
     }, 8000, 'leave notice');
 
-    const rejoined = await a.poll({ since: 0, v: -1, qs: '&nick=flap-user&vis=1' });
+    // The released session reclaims its old name explicitly (no auto-join),
+    // and the rejoin notice is still suppressed inside the 30s window.
+    assert.equal((await a.nick('flap-user')).data.ok, true, 'released name can be reclaimed');
+    const rejoined = await a.poll({ since: 0, v: -1, qs: '&vis=1' });
     assert.equal(rejoined.data.you.handle, 'flap-user');
     const poll = await obs.poll({ since: 0, v: -1 });
     const joins = poll.data.messages.filter((m) => m.text === 'flap-user joined');
@@ -1187,7 +1217,9 @@ test('no-JS and JS clients see the same room state', async () => {
     const posted = await nojs.postForm({ handle: nojsHandle, color: '1', text: 'shared-state-message' });
     assert.equal(posted.status, 303);
 
-    // JS client sees the same message through the poll API...
+    // JS client (joined with an explicit name) sees the same message
+    // through the poll API...
+    await js.page('/r/lobby');
     const poll = await js.poll({ since: 0, v: -1 });
     const msg = poll.data.messages.find((m) => m.text === 'shared-state-message');
     assert.ok(msg, 'JS client sees the no-JS message');
@@ -1244,8 +1276,10 @@ test('hidden tab that keeps polling is marked left after ABANDON_MS', async () =
     const later = await obs.poll({ since: 0, v: -1 });
     assert.equal(later.data.messages.filter((m) => m.text === 'abandoned-user left').length, 1, 'no notice storm');
 
-    // Returning later rejoins cleanly as just-joined with the same nickname.
-    const back = await aPoll('&vis=1&nick=abandoned-user');
+    // Returning later goes through name claiming again (the released
+    // session was swept), then rejoins cleanly as just-joined.
+    assert.equal((await a.nick('abandoned-user')).data.ok, true, 'abandoned name is reclaimable');
+    const back = await aPoll('&vis=1');
     assert.equal(back.data.you.handle, 'abandoned-user');
     assert.equal(
       back.data.presence.members.find((m) => m.handle === 'abandoned-user')?.state,
@@ -1380,7 +1414,7 @@ test('admin vs mod passwords: equal timing, role powers, badges, reserved names'
     // Reserved names (incl. look-alikes) cannot be chosen.
     for (const nick of ['admin', 'Administrator', 'ADMIN', 'owner', 'root', 'system', 'adm1n', 'r00t', '0wner']) {
       const res = await user.nick(nick);
-      assert.equal(res.data.error, 'reserved', `nick ${nick} must be reserved`);
+      assert.equal(res.data.error, 'taken', `nick ${nick} must be rejected with the generic error`);
     }
 
     // Forged role fields in a send are ignored.

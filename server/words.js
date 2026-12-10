@@ -24,11 +24,30 @@ export function randomHandle() {
   return `${ADJECTIVES[randomInt(ADJECTIVES.length)]}-${NOUNS[randomInt(NOUNS.length)]}`;
 }
 
-// Lobby nicknames: 2-20 chars, letters/numbers/dash/underscore.
+// Chosen names: 2-20 chars, ASCII letters/numbers/dash/underscore only.
+// Whitespace is trimmed by the server before validation. Uniqueness is
+// first-come-first-served per room, compared case-insensitively AND by a
+// confusable "skeleton" (see nameSkeleton), and every rejection uses the
+// same generic message so nobody can probe who holds a name or why a
+// candidate was refused.
 export const NICK_RE = /^[A-Za-z0-9_-]{2,20}$/;
+export const NAME_TAKEN_MESSAGE = 'That name is taken. Pick another.';
 
 export function isValidNick(nick) {
-  return typeof nick === 'string' && NICK_RE.test(nick) && !isReservedHandle(nick);
+  if (typeof nick !== 'string') return false;
+  const trimmed = nick.trim();
+  return NICK_RE.test(trimmed) && !isReservedHandle(trimmed);
+}
+
+// Confusable skeleton for uniqueness: lowercase, fold 0->o and 1/i->l,
+// strip dashes/underscores. "Bob", "b0b", "B_ob" and "lvory"/"Ivory" all
+// collide under this fold and so cannot coexist in one room.
+export function nameSkeleton(name) {
+  return String(name ?? '')
+    .toLowerCase()
+    .replace(/0/g, 'o')
+    .replace(/[1i]/g, 'l')
+    .replace(/[-_]/g, '');
 }
 
 // "moderator", "admin", "administrator", "owner", "root" and "system" (and
@@ -54,7 +73,13 @@ export function isReservedHandle(handle) {
   if (normalized === 'mod' || normalized === 'mods' || normalized === 'adm' || normalized === 'sys') {
     return true;
   }
-  return RESERVED_WORDS.some((word) => normalized.includes(word));
+  if (RESERVED_WORDS.some((word) => normalized.includes(word))) return true;
+  // Skeleton look-alikes of reserved words ("m0d", "adm1n", ...) are
+  // reserved too, even when the homoglyph fold above misses them.
+  const skeleton = nameSkeleton(handle);
+  return ['moderator', 'administrator', 'admin', 'owner', 'root', 'system', 'mod'].some(
+    (word) => skeleton === word || skeleton.includes(word),
+  );
 }
 
 export function uniqueHandle(taken) {

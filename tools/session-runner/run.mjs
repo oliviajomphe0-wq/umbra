@@ -288,7 +288,9 @@ class RunnerSession {
     let lastErr = null;
     for (let attempt = 0; attempt < 5 && !stopping; attempt += 1) {
       try {
-        await this.client.join(this.nick);
+        // The name-squatter persona deliberately tries one contested
+        // name first; the client falls back to a free variant on "taken".
+        await this.client.join(this.persona === 'name-squatter' ? 'squatter-target' : this.nick);
         return true;
       } catch (err) {
         lastErr = err;

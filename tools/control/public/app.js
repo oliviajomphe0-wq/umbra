@@ -4,7 +4,7 @@
   'use strict';
 
   const $ = (id) => document.getElementById(id);
-  const PERSONAS = ['random', 'chatty', 'lurker', 'idler', 'tab-hider', 'flaky', 'leaver'];
+  const PERSONAS = ['random', 'chatty', 'lurker', 'idler', 'tab-hider', 'flaky', 'leaver', 'name-squatter'];
 
   let csrfToken = '';
   let sessionCount = 3;

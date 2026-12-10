@@ -316,7 +316,7 @@ function messageHtml(m, isLobby = false) {
 </article>`;
 }
 
-export function roomPage({ onion, rooms, room, handle, color, present, away = 0, members = [], notice = '', locked = false, kind = 'private', refreshSeconds = 20, isMod = false, role = null, modConfigured = false }) {
+export function roomPage({ onion, rooms, room, handle, color, present, away = 0, members = [], notice = '', locked = false, kind = 'private', refreshSeconds = 20, isMod = false, role = null, modConfigured = false, nameError = false }) {
   const isLobby = kind === 'lobby';
   const recent = room.messages.slice(-80);
   // Persistent UNENCRYPTED marker in the header.
@@ -386,18 +386,6 @@ export function roomPage({ onion, rooms, room, handle, color, present, away = 0,
     <span class="members-legend" title="new = just joined. Bright = active (interacted in the last 2 minutes). Slightly dimmed = idle (here, but quiet). More dimmed = away (tab hidden or quiet for a minute+).">new \u00b7 bright = active \u00b7 dimmed = idle/away</span>
   </div>
 
-  ${isLobby ? `<div class="nick-gate" id="nick-gate" hidden>
-    <div class="nick-gate-copy">
-      <strong>Pick a nickname to join the lobby</strong>
-      <span>until you do, you are not fully in the room \u2014 2\u201320 characters \u00b7 letters, numbers, dash, underscore \u00b7 no account, no password</span>
-    </div>
-    <div class="nick-gate-row">
-      <input class="input nick-gate-input mono" id="nick-gate-input" type="text" maxlength="20" autocomplete="off" spellcheck="false" placeholder="your nickname">
-      <button class="btn btn-ghost btn-sm" id="nick-gate-random" type="button">Random</button>
-      <button class="btn btn-primary btn-sm" id="nick-gate-join" type="button">Join</button>
-    </div>
-    <p class="nick-error" id="nick-error" hidden></p>
-  </div>` : ''}
 
   <div class="mod-tools" id="mod-tools"${isMod ? '' : ' hidden'}>
     <span class="mod-tools-title">Moderator</span>
@@ -413,7 +401,7 @@ export function roomPage({ onion, rooms, room, handle, color, present, away = 0,
 
   <noscript>
     ${isLobby
-      ? `<div class="noscript-warn">JavaScript is off. This is the public lobby: posts are plaintext (the header says so). Pick your nickname in the composer below \u2014 it is checked when you post \u2014 and this page reloads every ${Number(refreshSeconds) || 20} seconds (clearing an unsent draft). Moderators: use the MOD link above to log in; your session stays moderator until you leave mod or 12 hours pass.</div>`
+      ? `<div class="noscript-warn">JavaScript is off. This is the public lobby: posts are plaintext (the header says so). this page reloads every ${Number(refreshSeconds) || 20} seconds (clearing an unsent draft). Moderators: use the MOD link above to log in; your session stays moderator until you leave mod or 12 hours pass.</div>`
       : '<div class="noscript-warn">JavaScript is off. Private rooms only accept encrypted messages, which need JavaScript \u2014 this form cannot post here. The public lobby (/r/lobby) is plaintext and works without JavaScript. Encrypted history stays locked here. Moderators can still review controls on the MOD page linked above.</div>'}
   </noscript>
 
@@ -422,6 +410,12 @@ export function roomPage({ onion, rooms, room, handle, color, present, away = 0,
       ${messageList}
     </div>
   </div>
+
+  <form class="nick-change" id="nick-change-form" method="post" action="/r/${esc(room.slug)}/nick">
+    <input class="input nick-input mono" id="nick-input" name="nick" type="text" maxlength="20" autocomplete="off" spellcheck="false" placeholder="New name" aria-label="New name">
+    <button class="btn btn-ghost btn-sm" type="submit">Change name</button>
+  </form>
+  <p class="nick-error" id="nick-change-error"${nameError ? '' : ' hidden'}>That name is taken. Pick another.</p>
 
   <div class="composer-wrap">
     ${isLobby ? '' : `<div class="unlock" id="unlock" hidden>
@@ -436,15 +430,11 @@ export function roomPage({ onion, rooms, room, handle, color, present, away = 0,
     </div>`}
 
     <form class="composer" id="composer" method="post" action="/r/${esc(room.slug)}/send">
-      ${isLobby
-        ? `<input class="nick-input mono" id="nick-input" name="handle" value="${esc(handle)}" maxlength="20" autocomplete="off" spellcheck="false" aria-label="Nickname">`
-        : `<input type="hidden" name="handle" value="${esc(handle)}">`}
+      <input type="hidden" name="handle" value="${esc(handle)}">
       <input type="hidden" name="color" value="${Number(color) || 0}">
       <textarea id="input" name="text" rows="1" maxlength="2000" placeholder="say something\u2026" autocomplete="off" spellcheck="false" required></textarea>
       <div class="composer-bar">
-        ${isLobby
-          ? `<span class="you" id="you"><span class="avatar dot-${Number(color) || 0}" aria-hidden="true"></span></span><button class="btn btn-ghost btn-sm" id="nick-random" type="button">Random</button>`
-          : `<span class="you" id="you"><span class="avatar dot-${Number(color) || 0}" aria-hidden="true"></span><span id="you-handle">${esc(handle)}</span></span>`}
+        <span class="you" id="you"><span class="avatar dot-${Number(color) || 0}" aria-hidden="true"></span><span id="you-handle">${esc(handle)}</span></span>
         <span class="composer-right">
           <span class="charcount" id="charcount">0 / 2000</span>
           ${role === 'admin'
@@ -919,5 +909,36 @@ export function transmissionsPage({
     title: 'Transmissions',
     body,
     head: '<meta name="robots" content="noindex">',
+  });
+}
+
+// Name screen: shown before joining any room, until a name is accepted.
+// The chat is not rendered here at all. Works as a plain form with no
+// JavaScript; /name.js only enhances it (Random fills the field without
+// submitting, Join posts JSON and preserves any invite-link fragment).
+export function nameScreenPage({ onion, rooms, room, suggested = '', error = '' }) {
+  const body = `<main class="name-screen">
+    <p class="eyebrow"><span class="eyebrow-dot"></span>Choose your name</p>
+    <h1 class="name-title">Who's joining?</h1>
+    <p class="name-lede">Pick a name for this room. 2–20 characters: letters, numbers, dash and underscore. First come, first served — no account, no password.</p>
+    <form id="name-form" method="post" action="/r/${esc(room.slug)}/nick">
+      <label for="name-input">Your name</label>
+      <input class="input mono" id="name-input" name="nick" type="text" maxlength="20" value="${esc(suggested)}" autocomplete="off" spellcheck="false" placeholder="e.g. quiet-moth">
+      <p class="nick-error" id="name-error"${error ? '' : ' hidden'}>${esc(error)}</p>
+      <div class="name-actions">
+        <a class="btn btn-ghost btn-sm" id="name-random" href="/r/${esc(room.slug)}?random=1">Random</a>
+        <button class="btn btn-primary btn-sm" type="submit">Join</button>
+      </div>
+    </form>
+    <p class="name-note"><a href="/">Back to the front door</a></p>
+  </main>`;
+  return layout({
+    title: 'Choose your name · umbra',
+    onion,
+    rooms,
+    body,
+    bodyClass: 'page-front',
+    bare: true,
+    head: '<meta name="robots" content="noindex"><script src="/name.js" defer></script>',
   });
 }

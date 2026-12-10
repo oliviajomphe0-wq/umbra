@@ -14,6 +14,23 @@ function b64u(bytes) {
   return Buffer.from(bytes).toString('base64url');
 }
 
+const LOCAL_ADJECTIVES = ['quiet', 'amber', 'hollow', 'velvet', 'distant', 'pale', 'slow', 'hidden', 'silent', 'soft', 'copper', 'misty', 'still', 'winter', 'paper', 'silver'];
+const LOCAL_NOUNS = ['moth', 'fern', 'ember', 'willow', 'river', 'stone', 'cloud', 'candle', 'meadow', 'otter', 'raven', 'field', 'dust', 'petal', 'wren', 'frost'];
+
+export function localRandomHandle() {
+  const a = LOCAL_ADJECTIVES[Math.floor(Math.random() * LOCAL_ADJECTIVES.length)];
+  const n = LOCAL_NOUNS[Math.floor(Math.random() * LOCAL_NOUNS.length)];
+  return `${a}-${n}`;
+}
+
+// Next explicit candidate after a "taken" rejection: bump a numeric
+// suffix (…-2, …-3) staying within the 20-char name limit.
+export function bumpCandidate(candidate) {
+  const match = /^(.*)-(\d+)$/.exec(candidate);
+  if (match) return `${match[1]}-${Number(match[2]) + 1}`.slice(0, 20);
+  return `${String(candidate).slice(0, 17)}-2`;
+}
+
 export class HttpStatusError extends Error {
   constructor(status, data, path) {
     super(`HTTP ${status} for ${path}`);
@@ -182,15 +199,27 @@ export class SessionClient {
   async join(desiredNick = null) {
     const res = await this.request('GET', '/r/lobby');
     if (res.status >= 400) throw new HttpStatusError(res.status, res.data, '/r/lobby');
-    const match = String(res.text).match(/name="handle" value="([^"]+)"/);
-    if (match) this.handle = match[1];
-    this.joinedAt = Date.now();
-    this.lastInteractionAt = this.joinedAt;
-    if (desiredNick && desiredNick !== this.handle) {
-      const data = await this.setNick(desiredNick);
-      if (data && data.ok) this.handle = data.handle;
+    // The room now opens on a name screen: no name exists until one is
+    // claimed. Prefer the caller's explicit choice, then the screen's
+    // server suggestion, then a locally generated explicit name. If the
+    // candidate is taken, pick another and try again.
+    let candidate = desiredNick || null;
+    if (!candidate) {
+      const match = String(res.text).match(/name="nick"[^>]*value="([^"]+)"/);
+      if (match) candidate = match[1];
     }
-    return this.handle;
+    if (!candidate) candidate = localRandomHandle();
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      const data = await this.setNick(candidate);
+      if (data && data.ok) {
+        this.handle = data.handle;
+        this.joinedAt = Date.now();
+        this.lastInteractionAt = this.joinedAt;
+        return this.handle;
+      }
+      candidate = bumpCandidate(candidate);
+    }
+    throw new Error(`could not claim a name (last tried ${candidate})`);
   }
 
   async setNick(nick) {

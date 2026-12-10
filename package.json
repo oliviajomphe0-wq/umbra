@@ -9,7 +9,7 @@
     "start": "node server/index.js",
     "check-content": "node scripts/check-content.mjs",
     "dev": "node --watch server/index.js",
-    "test": "node --test tests/integration.test.mjs tests/session-runner.test.mjs tests/control.test.mjs tests/content.test.mjs tests/transmissions.test.mjs",
+    "test": "node --test tests/integration.test.mjs tests/session-runner.test.mjs tests/control.test.mjs tests/content.test.mjs tests/transmissions.test.mjs tests/names.test.mjs",
     "test:backup": "bash tests/backup-age.test.sh",
     "test:browser": "node --test tests/browser.test.mjs",
     "test:modpass": "bash tests/mod-password-script.test.sh",

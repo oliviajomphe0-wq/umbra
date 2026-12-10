@@ -1,11 +1,13 @@
 // Persona assignment and timing helpers. Pure functions (random injectable)
 // so the unit tests can pin the ranges exactly.
 
-export const PERSONAS = ['chatty', 'lurker', 'idler', 'tab-hider', 'flaky', 'leaver'];
-export const SCENARIOS = ['mixed', 'join-storm', 'slow-bleed', 'reconnect-chaos'];
+export const PERSONAS = ['chatty', 'lurker', 'idler', 'tab-hider', 'flaky', 'leaver', 'name-squatter'];
+export const SCENARIOS = ['mixed', 'join-storm', 'slow-bleed', 'reconnect-chaos', 'name-clash'];
 
 export function personaFor(index, scenario = 'mixed') {
   switch (scenario) {
+    case 'name-clash':
+      return index === 0 ? 'chatty' : 'name-squatter';
     case 'join-storm':
       return index % 3 === 0 ? 'chatty' : 'lurker';
     case 'slow-bleed':

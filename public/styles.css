@@ -1845,55 +1845,76 @@ a.space-card:hover {
   background: var(--accent);
 }
 
-/* lobby nickname gate + composer nickname input */
-.nick-gate {
-  flex: none;
-  width: calc(100% - 56px);
-  max-width: 760px;
-  margin: 12px auto 0;
-  padding: 13px 14px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  background: var(--surface);
-  border: 1px solid rgba(251, 191, 36, 0.3);
-  border-radius: 11px;
+/* chosen-name screen + change-name control */
+.name-screen {
+  max-width: 440px;
+  margin: 0 auto;
+  padding: 56px 20px;
+  width: 100%;
+  box-sizing: border-box;
 }
 
-.nick-gate-copy {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
+.name-title {
+  font-size: clamp(1.6rem, 6vw, 2.2rem);
+  line-height: 1.15;
+  margin: 4px 0 10px;
+  overflow-wrap: break-word;
 }
 
-.nick-gate-copy strong {
-  font-size: 12.5px;
-  font-weight: 600;
-}
-
-.nick-gate-copy span {
-  font-size: 11px;
+.name-lede {
+  color: var(--secondary);
   line-height: 1.55;
-  color: var(--muted);
+  margin: 0 0 22px;
 }
 
-.nick-gate-row {
+#name-form label {
+  display: block;
+  color: var(--muted);
+  font-size: 0.85rem;
+  margin-bottom: 6px;
+}
+
+#name-input {
+  width: 100%;
+  box-sizing: border-box;
+  font-size: 1rem;
+}
+
+.name-actions {
   display: flex;
   gap: 8px;
   flex-wrap: wrap;
+  margin-top: 12px;
 }
 
-.nick-gate-input {
-  flex: 1;
-  min-width: 140px;
-  font-size: 12px;
+.name-note {
+  margin-top: 20px;
+  font-size: 0.9rem;
 }
 
 .nick-error {
-  margin: 0;
+  margin: 8px 0 0;
   font-family: var(--mono);
-  font-size: 10px;
+  font-size: 11px;
   color: #f0a3a3;
+}
+
+.nick-change {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  padding: 10px 20px 0;
+  flex-wrap: wrap;
+}
+
+.nick-change .nick-input {
+  flex: 1 1 160px;
+  min-width: 0;
+  max-width: 240px;
+}
+
+#nick-change-error {
+  margin: 4px 20px 0;
 }
 
 .nick-input {
@@ -2433,8 +2454,7 @@ body.sidebar-open .menu-btn span:last-child {
 
   .notice,
   .members,
-  .mod-tools,
-  .nick-gate {
+  .mod-tools {
     width: calc(100% - 32px);
   }
 

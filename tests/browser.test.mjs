@@ -91,6 +91,24 @@ function writeModPasswordFile(password) {
   return file;
 }
 
+let joinCounter = 0;
+// Open a room and, if the name screen is shown, claim an explicit name
+// (as a real visitor would) before returning the joined page.
+async function joinRoom(page, base, slug = 'lobby', name = null) {
+  await page.goto(`${base}/r/${slug}`, { waitUntil: 'domcontentloaded' });
+  if (await page.locator('#name-form').count()) {
+    joinCounter += 1;
+    const chosen = name || `browser${joinCounter}`;
+    await page.fill('#name-input', chosen);
+    await Promise.all([
+      page.waitForSelector('#you-handle', { timeout: 10_000 }),
+      page.locator('#name-form button[type="submit"]').click(),
+    ]);
+    return chosen;
+  }
+  return page.locator('#you-handle').innerText().catch(() => null);
+}
+
 // Storage throws on access, crypto.subtle is gone: the lobby must not care.
 const HOSTILE_ENV = () => {
   const boom = () => {
@@ -161,7 +179,7 @@ for (const engineName of ['firefox', 'chromium']) {
       const errors = [];
       page.on('pageerror', (err) => errors.push(String(err)));
 
-      await page.goto(`${srv.base}/r/lobby`, { waitUntil: 'domcontentloaded' });
+      await joinRoom(page, srv.base, 'lobby');
 
       // The page renders a real UI, not a blank/fatal screen.
       await page.waitForSelector('#public-pill', { state: 'visible', timeout: 10_000 });
@@ -180,26 +198,26 @@ for (const engineName of ['firefox', 'chromium']) {
       // Joined presence: the client auto-confirms the server-assigned nick,
       // and that nick is listed in "present" (including itself).
       await page.waitForFunction(() => {
-        const nick = document.getElementById('nick-input')?.value || '';
+        const nick = document.getElementById('you-handle')?.textContent || '';
         const chips = [...document.querySelectorAll('#members .member-handle')].map((n) => n.textContent);
         return nick && chips.includes(nick) && Number(document.getElementById('presence')?.textContent) >= 1;
       }, null, { timeout: 10_000 });
       const self = await page.evaluate(() => ({
-        nick: document.getElementById('nick-input').value,
+        nick: document.getElementById('you-handle').textContent,
         chips: [...document.querySelectorAll('#members .member-handle')].map((n) => n.textContent),
         present: Number(document.getElementById('presence').textContent),
-        gateHidden: document.getElementById('nick-gate')?.hidden !== false,
+        gateHidden: document.getElementById('name-form') === null,
       }));
       assert.ok(self.chips.includes(self.nick), 'new joiner must appear in its own member list');
       assert.ok(self.present >= 1);
-      assert.equal(self.gateHidden, true, 'assigned nickname is auto-confirmed (no gate)');
+      assert.equal(self.gateHidden, true, 'chosen nickname is confirmed (no name screen after joining)');
       assert.deepEqual(errors, [], 'no uncaught page errors');
 
       // A second user joins: same browser but a separate context (separate
       // cookie jar = separate session). Two tabs in one context would share
       // a session, and presence must stay 1 in that case.
       const sameSessionTab = await context.newPage();
-      await sameSessionTab.goto(`${srv.base}/r/lobby`, { waitUntil: 'domcontentloaded' });
+      await joinRoom(sameSessionTab, srv.base, 'lobby');
       await page.waitForTimeout(500);
       assert.equal(
         Number(await page.textContent('#presence')),
@@ -211,7 +229,7 @@ for (const engineName of ['firefox', 'chromium']) {
       const context2 = await browser.newContext();
       await context2.addInitScript(HOSTILE_ENV);
       const page2 = await context2.newPage();
-      await page2.goto(`${srv.base}/r/lobby`, { waitUntil: 'domcontentloaded' });
+      await joinRoom(page2, srv.base, 'lobby');
       await page2.waitForFunction(
         () => Number(document.getElementById('presence')?.textContent) >= 2,
         null,
@@ -235,7 +253,7 @@ test('a thrown startup error shows a visible message instead of a blank page', {
   const browser = await playwright.chromium.launch();
   try {
     const page = await browser.newPage();
-    await page.goto(`${srv.base}/r/lobby`, { waitUntil: 'domcontentloaded' });
+    await joinRoom(page, srv.base, 'lobby');
     await page.evaluate(() => {
       setTimeout(() => {
         throw new Error('synthetic boom at http://secret.onion/r/lobby#k=SECRETSECRETSECRET');
@@ -252,7 +270,7 @@ test('a thrown startup error shows a visible message instead of a blank page', {
 
     // Unhandled promise rejections get the same treatment.
     const page2 = await browser.newPage();
-    await page2.goto(`${srv.base}/r/lobby`, { waitUntil: 'domcontentloaded' });
+    await joinRoom(page2, srv.base, 'lobby');
     await page2.evaluate(() => {
       Promise.reject(new Error('synthetic reject'));
     });
@@ -271,15 +289,20 @@ test('no-JS path: lobby renders and posts without JavaScript', { skip: engineSki
     const context = await browser.newContext({ javaScriptEnabled: false });
     const page = await context.newPage();
     await page.goto(`${srv.base}/r/lobby`);
+    const nick = `nojs${randomBytes(3).toString('hex')}`;
+    const text = `hello from noscript ${randomBytes(4).toString('hex')}`;
+
+    // Name screen first: plain form post joins (exactly what a JS-off
+    // Tor Browser does), then the server-rendered room appears.
+    await page.fill('#name-input', nick);
+    await Promise.all([
+      page.waitForNavigation({ waitUntil: 'load' }),
+      page.click('#name-form button[type="submit"]'),
+    ]);
 
     // Server-rendered and clearly labeled.
     assert.match(await page.textContent('#public-pill'), /PUBLIC/);
     assert.ok(await page.isVisible('.noscript-warn'), 'no-JS warning is shown');
-    const nick = `nojs${randomBytes(3).toString('hex')}`;
-    const text = `hello from noscript ${randomBytes(4).toString('hex')}`;
-
-    // Nickname input + plain form post, exactly what a JS-off Tor Browser does.
-    await page.fill('#nick-input', nick);
     await page.fill('#input', text);
     await Promise.all([
       page.waitForNavigation({ waitUntil: 'load' }),
@@ -307,7 +330,7 @@ test('MOD dialog: wrong password, right password, Leave mod (lobby + private)', 
   try {
     const context = await browser.newContext();
     const page = await context.newPage();
-    await page.goto(`${srv.base}/r/lobby`, { waitUntil: 'domcontentloaded' });
+    await joinRoom(page, srv.base, 'lobby');
     await page.waitForFunction(() => document.getElementById('mod-btn')?.textContent.trim() === 'MOD');
 
     await page.click('#mod-btn');
@@ -339,7 +362,7 @@ test('MOD dialog: wrong password, right password, Leave mod (lobby + private)', 
       body: JSON.stringify({ slug }),
     });
     assert.equal(created.status, 201);
-    await page.goto(`${srv.base}/r/${slug}`, { waitUntil: 'domcontentloaded' });
+    await joinRoom(page, srv.base, slug);
     await page.waitForFunction(
       () => document.getElementById('mod-btn')?.textContent.trim() === 'MOD ON',
       null,
@@ -368,6 +391,9 @@ test('delayed CSS/JS shows only the connecting splash (no FOUC)', { skip: engine
     const context = await browser.newContext();
     const page = await context.newPage();
     const delay = (ms) => new Promise((r) => setTimeout(r, ms));
+    // Join first (the name screen has no splash); then delay the room's
+    // assets on reload so the connecting splash is what paints first.
+    await joinRoom(page, srv.base, 'lobby');
     await context.route('**/styles.css', async (route) => { await delay(3000); await route.continue(); });
     await context.route('**/app.js', async (route) => { await delay(3000); await route.continue(); });
 
@@ -412,7 +438,7 @@ test('mobile width: short PUBLIC pill, MOD button in composer (44px), beacon lea
   try {
     const context = await browser.newContext({ viewport: { width: 360, height: 640 } });
     const page = await context.newPage();
-    await page.goto(`${srv.base}/r/lobby`, { waitUntil: 'domcontentloaded' });
+    await joinRoom(page, srv.base, 'lobby');
     await page.waitForSelector('#mod-btn', { state: 'visible', timeout: 10_000 });
 
     const layout = await page.evaluate(() => {
@@ -450,7 +476,7 @@ test('mobile width: short PUBLIC pill, MOD button in composer (44px), beacon lea
     // Beacon leave: hiding the tab drops this user from a second client's view.
     const observer = await browser.newContext({ viewport: { width: 360, height: 640 } });
     const observerPage = await observer.newPage();
-    await observerPage.goto(`${srv.base}/r/lobby`, { waitUntil: 'domcontentloaded' });
+    await joinRoom(observerPage, srv.base, 'lobby');
     await page.waitForFunction(
       () => Number(document.getElementById('presence')?.textContent) >= 2,
       null,
@@ -486,13 +512,13 @@ test('tab hidden for 5+ minutes stops polling; returning resyncs same session', 
       if (req.url().includes('/poll')) pollRequests += 1;
     });
 
-    await page.goto(`${srv.base}/r/lobby`, { waitUntil: 'domcontentloaded' });
+    await joinRoom(page, srv.base, 'lobby');
     await page.waitForFunction(
       () => Number(document.getElementById('presence')?.textContent) >= 1,
       null,
       { timeout: 10_000 },
     );
-    const nickBefore = await page.inputValue('#nick-input');
+    const nickBefore = await page.textContent('#you-handle');
 
     await page.evaluate(() => {
       Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true });
@@ -514,7 +540,7 @@ test('tab hidden for 5+ minutes stops polling; returning resyncs same session', 
       { timeout: 10_000 },
     );
     assert.ok(pollRequests > stoppedAt, 'polling resumes on return');
-    assert.equal(await page.inputValue('#nick-input'), nickBefore, 'same nickname after resync');
+    assert.equal(await page.textContent('#you-handle'), nickBefore, 'same nickname after resync');
   } finally {
     await browser.close();
     await srv.stop();
@@ -591,7 +617,7 @@ test('ADMIN dialog: admin button state, crown badge, leave (lobby + private)', {
   try {
     const context = await browser.newContext();
     const page = await context.newPage();
-    await page.goto(`${srv.base}/r/lobby`, { waitUntil: 'domcontentloaded' });
+    await joinRoom(page, srv.base, 'lobby');
     await page.waitForFunction(() => document.getElementById('mod-btn')?.textContent.trim() === 'MOD');
 
     await page.click('#mod-btn');
@@ -628,7 +654,7 @@ test('ADMIN dialog: admin button state, crown badge, leave (lobby + private)', {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ slug }),
     });
-    await page.goto(`${srv.base}/r/${slug}`, { waitUntil: 'domcontentloaded' });
+    await joinRoom(page, srv.base, slug);
     await page.waitForFunction(
       () => document.getElementById('mod-btn')?.textContent.trim() === 'ADMIN ON',
       null,
@@ -775,6 +801,61 @@ test('transmissions at 360px with JavaScript disabled: no overflow, no external 
       getComputedStyle(document.querySelector('.transmission-rings')).animationName,
     );
     assert.equal(animationName, 'none', 'ring drift is disabled under prefers-reduced-motion');
+  } finally {
+    await browser.close();
+    await srv.stop();
+  }
+});
+
+test('name screen entry flow at 360px: random fills only, join, taken, change name', { skip: engineSkip('chromium') }, async () => {
+  const srv = await startServer();
+  const browser = await playwright.chromium.launch();
+  try {
+    const context = await browser.newContext({ viewport: { width: 360, height: 640 } });
+    const page = await context.newPage();
+    await page.goto(`${srv.base}/r/lobby`, { waitUntil: 'domcontentloaded' });
+
+    assert.ok(await page.locator('#name-form').isVisible(), 'name screen shown before joining');
+    assert.equal(await page.locator('#messages').count(), 0, 'chat is not shown before joining');
+    const overflow = await page.evaluate(
+      () => document.documentElement.scrollWidth > document.documentElement.clientWidth + 1,
+    );
+    assert.equal(overflow, false, 'name screen must not overflow at 360px');
+
+    // Random only fills the field; it never joins.
+    await page.click('#name-random');
+    const suggested = await page.inputValue('#name-input');
+    assert.match(suggested, /^[a-z]+-[a-z]+$/, 'random fills a candidate name');
+    assert.ok(await page.locator('#name-form').isVisible(), 'still on the name screen after Random');
+
+    await page.fill('#name-input', 'FlowTester');
+    await Promise.all([
+      page.waitForSelector('#you-handle', { timeout: 10_000 }),
+      page.locator('#name-form button[type="submit"]').click(),
+    ]);
+    assert.equal(await page.textContent('#you-handle'), 'FlowTester');
+
+    // A second visitor choosing the same name gets only the generic error.
+    const context2 = await browser.newContext({ viewport: { width: 360, height: 640 } });
+    const page2 = await context2.newPage();
+    await page2.goto(`${srv.base}/r/lobby`, { waitUntil: 'domcontentloaded' });
+    await page2.fill('#name-input', 'flowtester');
+    await page2.locator('#name-form button[type="submit"]').click();
+    await page2.waitForFunction(
+      () => document.getElementById('name-error')?.hidden === false &&
+        document.getElementById('name-error')?.textContent.includes('That name is taken. Pick another.'),
+      null,
+      { timeout: 10_000 },
+    );
+
+    // Change name from the composer control.
+    await page.fill('#nick-input', 'FlowRenamed');
+    await page.locator('#nick-change-form button[type="submit"]').click();
+    await page.waitForFunction(
+      () => document.getElementById('you-handle')?.textContent === 'FlowRenamed',
+      null,
+      { timeout: 10_000 },
+    );
   } finally {
     await browser.close();
     await srv.stop();

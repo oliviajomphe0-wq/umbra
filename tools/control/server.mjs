@@ -100,7 +100,7 @@ const LOGIN_DELAY_MS = Number(process.env.UMBRA_CONTROL_DELAY_MS || 1000) || 0;
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const COOKIE = 'umbra_ctrl';
 
-const PERSONAS = ['random', 'chatty', 'lurker', 'idler', 'tab-hider', 'flaky', 'leaver'];
+const PERSONAS = ['random', 'chatty', 'lurker', 'idler', 'tab-hider', 'flaky', 'leaver', 'name-squatter'];
 const SCENARIOS = ['mixed', 'join-storm', 'slow-bleed', 'reconnect-chaos'];
 const DURATIONS = [300, 600, 1800, 3600];
 
